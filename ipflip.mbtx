@@ -1,0 +1,4589 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/semaphore",
+  "moonbitlang/core/env",
+  "moonbitlang/core/random",
+  "moonbitlang/core/string",
+}
+----
+
+// =====================================================================
+// ipflip.mbtx - single-file build-less edition of the IPTapDance project.
+//
+// Run with:  moonx ipflip.mbtx [options]
+//
+// Generated from config.mbt / shell.mbt / scan.mbt / adapter.mbt /
+// log.mbt / block.mbt / monitor.mbt / rotate.mbt / cmd/main/main.mbt.
+// The native project in this directory remains the source of truth;
+// regenerate after any change.
+// =====================================================================
+// ----- config -----
+
+///|
+/// Runtime configuration for the IP rotator.
+///
+/// Every field is resolved once at startup so that the periodic loop never has
+/// to re-parse the command line or re-detect the adapter.
+
+///|
+/// Inclusive millisecond range used by the random blocker.
+pub(all) struct DurationRange {
+  min_ms : Int32
+  max_ms : Int32
+}
+
+///|
+/// An optional, explicit target range inside one /24 subnet.
+pub(all) struct IpRange {
+  /// Lowest usable host octet (inclusive).
+  start_host : Int32
+  /// Highest usable host octet (inclusive).
+  end_host : Int32
+}
+
+///|
+pub(all) struct Config {
+  /// Interface name as understood by `netsh`, e.g. `以太网`.
+  mut iface : String
+  /// First three octets of the subnet, e.g. `192.168.1`.
+  mut prefix : String
+  /// Explicit target range. `None` means the whole subnet (1~254).
+  mut target_range : IpRange?
+  /// Subnet mask to apply together with the new address.
+  mut mask : String
+  /// Default gateway to re-apply together with the new address.
+  mut gateway : String
+  /// Statically configured DNS servers. Empty means "leave DNS untouched".
+  mut dns : Array[String]
+  /// Explicit refresh interval. `None` means the default 2 minutes.
+  mut interval_ms : Int32?
+  /// Random pause length. `None` disables blocking. Default is fixed 5 seconds.
+  mut block_duration : DurationRange?
+  /// Delay between blocks. `None` disables blocking. Default is fixed 10 minutes.
+  mut block_interval : DurationRange?
+  /// Per-host ICMP timeout of the pre-change subnet sweep, in milliseconds.
+  mut sweep_timeout_ms : Int32
+  /// Random probes to try before handing over to the full scan.
+  mut max_probes : Int32
+  /// Number of address changes to perform; `0` means run forever.
+  mut max_changes : Int32
+  /// Probe every change without touching the adapter.
+  mut dry_run : Bool
+  /// Classify the whole subnet before picking, instead of drawing at random.
+  mut full_scan : Bool
+  /// Rotate a second, static IPv6 address in parallel with IPv4.
+  mut v6_enabled : Bool
+  /// The /64 network prefix used for IPv6, e.g. `240e:331:2463:f700`.
+  mut v6_prefix : String
+  /// Inclusive interface-identifier pool inside that /64 (`::100` ~ `::244`).
+  mut v6_start_iid : Int32
+  mut v6_end_iid : Int32
+  /// IPv6 gateway, excluded from the pool even when it falls inside it.
+  mut v6_gateway : String
+  /// Optional IPv6 DNS servers; empty leaves IPv6 DNS untouched.
+  mut v6_dns : Array[String]
+  /// Refresh interval of the outbound connection monitor, in milliseconds.
+  mut monitor_refresh_ms : Int32
+  /// Show only non-LAN destinations in the monitor; `false` shows every TCP peer.
+  mut monitor_external_only : Bool
+  /// Run the normal rotation loop in parallel with the interactive monitor.
+  mut monitor_with_rotate : Bool
+  /// Highlight processes that read the clipboard while holding outbound links.
+  mut monitor_clip_alert : Bool
+  /// Lookback window for clipboard-read events, in milliseconds.
+  mut monitor_clip_window_ms : Int32
+  /// TX rate in bytes/s above which the global TX figure is shown in red.
+  /// `0` disables the highlight. Default 1 MB/s (screen-recording uploads).
+  mut monitor_tx_alert_bps : Int64
+  /// Remote TCP endpoints blocked through Windows Firewall.
+  mut blocked_endpoints : Array[RemoteEndpoint]
+  /// Endpoints whose firewall block should be removed at startup.
+  mut unblock_endpoints : Array[RemoteEndpoint]
+  /// Processes whose inbound traffic should be blocked. Each entry is a PID,
+  /// an executable name, or a full executable path.
+  mut block_inbound : Array[String]
+  /// Inbound program blocks to remove. A name is resolved from running
+  /// processes; a path is used verbatim.
+  mut unblock_inbound : Array[String]
+  /// Keep existing connections alive when installing a block.
+  mut block_keep_existing : Bool
+  /// Print the installed ipflip firewall rules and exit.
+  mut list_blocks : Bool
+}
+
+///|
+/// Default refresh interval: 2 minutes, used when no interval is supplied.
+pub let default_interval_ms : Int32 = 120_000
+
+///|
+/// Default: no explicit range, so any free address in the subnet can be used.
+/// Pass `--range`, `--start` or `--end` to narrow it down.
+pub fn Config::default() -> Config {
+  {
+    iface: "以太网",
+    prefix: "192.168.1",
+    target_range: None,
+    mask: "255.255.255.0",
+    gateway: "192.168.1.1",
+    // DNS is deliberately left alone: `netsh interface ip set address` does not
+    // modify the resolver list, and overwriting a working configuration would
+    // be an unrequested change. Pass `--dns` to force static servers.
+    dns: [],
+    interval_ms: None,
+    block_duration: Some({ min_ms: 5_000, max_ms: 5_000, }),
+    block_interval: Some({ min_ms: 600_000, max_ms: 600_000, }),
+    // The whole /24 is swept with asynchronous pings, so the timeout is paid
+    // once rather than per address. 200 ms is plenty on a wired LAN and keeps
+    // a full sweep under a second.
+    sweep_timeout_ms: 200,
+    max_probes: 10,
+    max_changes: 0,
+    dry_run: false,
+    // Random pick is the default: it probes only the candidates it draws, so a
+    // cycle costs a few hundred milliseconds. `--full-scan` opts back into the
+    // slower whole-subnet classification.
+    full_scan: false,
+    v6_enabled: false,
+    v6_prefix: "auto",
+    v6_start_iid: 0x100,
+    v6_end_iid: 0x244,
+    v6_gateway: "",
+    v6_dns: [],
+    monitor_refresh_ms: 1000,
+    monitor_external_only: true,
+    monitor_with_rotate: false,
+    monitor_clip_alert: true,
+    monitor_clip_window_ms: 15_000,
+    monitor_tx_alert_bps: 1_048_576L,
+    blocked_endpoints: [],
+    unblock_endpoints: [],
+    block_inbound: [],
+    unblock_inbound: [],
+    block_keep_existing: false,
+    list_blocks: false,
+  }
+}
+
+///|
+/// Effective target range: explicit when supplied, otherwise the whole subnet.
+pub fn Config::range(self : Config) -> IpRange {
+  match self.target_range {
+    Some(r) => r
+    None => { start_host: 1, end_host: 254, }
+  }
+}
+
+///|
+/// Every host octet in the effective target range, in ascending order.
+pub fn Config::hosts(self : Config) -> Array[Int32] {
+  let r = self.range()
+  let out : Array[Int32] = []
+  for h = r.start_host; h <= r.end_host; h = h + 1 {
+    out.push(h)
+  }
+  out
+}
+
+///|
+/// True when `host` is inside the effective target range.
+pub fn Config::in_range(self : Config, host : Int32) -> Bool {
+  let r = self.range()
+  host >= r.start_host && host <= r.end_host
+}
+
+///|
+/// Human-readable range, marking the implicit whole-subnet default.
+pub fn Config::range_text(self : Config) -> String {
+  let r = self.range()
+  let suffix = if self.target_range is None { " (whole subnet)" } else { "" }
+  self.prefix +
+  "." +
+  r.start_host.to_string() +
+  " ~ " +
+  self.prefix +
+  "." +
+  r.end_host.to_string() +
+  suffix
+}
+
+///|
+/// Replace the explicit range, or clear it with `None`.
+pub fn Config::set_range(self : Config, range : IpRange?) -> Unit {
+  self.target_range = range
+}
+
+///|
+/// Set only the lower bound, keeping the current upper bound.
+pub fn Config::set_start(self : Config, host : Int32) -> Unit {
+  let r = self.range()
+  self.target_range = Some({ start_host: host, end_host: r.end_host, })
+}
+
+///|
+/// Set only the upper bound, keeping the current lower bound.
+pub fn Config::set_end(self : Config, host : Int32) -> Unit {
+  let r = self.range()
+  self.target_range = Some({ start_host: r.start_host, end_host: host, })
+}
+
+///|
+/// Effective refresh interval in milliseconds. Falls back to 2 minutes when
+/// the user did not supply `--interval`.
+pub fn Config::interval(self : Config) -> Int32 {
+  match self.interval_ms {
+    Some(ms) => ms
+    None => default_interval_ms
+  }
+}
+
+///|
+/// Random blocking is active only when both the duration and the interval are
+/// set. Clearing either one with `--no-block` turns the feature off.
+pub fn Config::blocking_enabled(self : Config) -> Bool {
+  self.block_duration is Some(_) && self.block_interval is Some(_)
+}
+
+///|
+/// Build a full IPv4 address string from a host octet.
+pub fn Config::addr(self : Config, host : Int32) -> String {
+  self.prefix + "." + host.to_string()
+}
+
+///|
+/// Extract the host octet of `ip` when it belongs to this pool, else `None`.
+pub fn Config::host_of(self : Config, ip : String) -> Int32? {
+  let parts = ip.split(".").collect()
+  guard parts.length() == 4 else { return None }
+  let head = [parts[0], parts[1], parts[2]]
+    .map(fn(p) { p.to_owned() })
+    .join(".")
+  guard head == self.prefix else { return None }
+  let v = @string.parse_int(parts[3]) catch { _ => return None }
+  if v >= 0 && v <= 255 {
+    Some(v)
+  } else {
+    None
+  }
+}
+
+///|
+/// One hexadecimal digit, or `-1` for anything else.
+fn hex_digit(c : Char) -> Int32 {
+  let v = c.to_int()
+  if v >= 48 && v <= 57 {
+    v - 48
+  } else if v >= 97 && v <= 102 {
+    v - 97 + 10
+  } else if v >= 65 && v <= 70 {
+    v - 65 + 10
+  } else {
+    -1
+  }
+}
+
+///|
+/// Parse a decimal or `0x`-free hexadecimal 32-bit IID value.
+pub fn parse_hex32(s : String) -> Int32? {
+  if s == "" {
+    return None
+  }
+  let mut value : Int32 = 0
+  for c in s {
+    let d = hex_digit(c)
+    guard d >= 0 else { return None }
+    value = value * 16 + d
+    guard value <= 0x7FFFFFFF else { return None }
+  }
+  Some(value)
+}
+
+///|
+/// Parse one hextet, returning `None` for invalid hex or more than 16 bits.
+fn parse_hextet(s : String) -> Int32? {
+  if s == "" {
+    return None
+  }
+  let mut value : Int32 = 0
+  for c in s {
+    let d = hex_digit(c)
+    guard d >= 0 else { return None }
+    value = value * 16 + d
+    guard value <= 0xFFFF else { return None }
+  }
+  Some(value)
+}
+
+///|
+/// Parse a colon-separated list of hextets (one side of a `::` compression).
+fn parse_hextet_list(s : String) -> Array[Int32]? {
+  if s == "" {
+    return Some([])
+  }
+  let out : Array[Int32] = []
+  for part in s.split(":") {
+    let p = part.to_owned()
+    guard p != "" else { return None }
+    match parse_hextet(p) {
+      Some(v) => out.push(v)
+      None => return None
+    }
+  }
+  Some(out)
+}
+
+///|
+/// Parse an IPv6 text address into eight 16-bit hextets.
+///
+/// Zone indexes (`%16`) and CIDR suffixes (`/64`) are ignored, and the `::`
+/// compression is expanded with zero hextets. Only textual parsing is needed:
+/// every address is produced or consumed by Windows tooling afterwards.
+pub fn parse_ipv6(addr : String) -> Array[Int32]? {
+  let mut s = addr.trim().to_owned()
+  let zoned : Array[StringView] = s.split("%").collect()
+  s = zoned[0].to_owned()
+  let cidr : Array[StringView] = s.split("/").collect()
+  s = cidr[0].to_owned()
+  let halves : Array[String] = s
+    .split("::")
+    .map(fn(x) { x.trim().to_owned() })
+    .collect()
+  if halves.length() == 2 {
+    match parse_hextet_list(halves[0]) {
+      Some(left) =>
+        match parse_hextet_list(halves[1]) {
+          Some(right) => {
+            guard left.length() + right.length() <= 8 else { return None }
+            let out : Array[Int32] = []
+            for v in left {
+              out.push(v)
+            }
+            let mut zeros = 8 - left.length() - right.length()
+            while zeros > 0 {
+              out.push(0)
+              zeros = zeros - 1
+            }
+            for v in right {
+              out.push(v)
+            }
+            Some(out)
+          }
+          None => None
+        }
+      None => None
+    }
+  } else if halves.length() == 1 {
+    match parse_hextet_list(halves[0]) {
+      Some(v) if v.length() == 8 => Some(v)
+      _ => None
+    }
+  } else {
+    None
+  }
+}
+
+///|
+/// Render one hextet in lower-case hex without leading zeroes.
+fn hex_char(n : Int32) -> Char {
+  if n < 10 {
+    (48 + n).unsafe_to_char()
+  } else {
+    (87 + n).unsafe_to_char()
+  }
+}
+
+///|
+pub fn hex4(v : Int32) -> String {
+  let digits : Array[Char] = []
+  let mut n = v
+  while n >= 16 {
+    digits.push(hex_char(n % 16))
+    n = n / 16
+  }
+  digits.push(hex_char(n))
+  let out = StringBuilder()
+  for i = digits.length() - 1; i >= 0; i = i - 1 {
+    out.write_char(digits[i])
+  }
+  out.to_string()
+}
+
+///|
+/// Parse a /64 prefix written as four hextets (`240e:331:2463:f700`) or as a
+/// full address. Short forms are padded with zero hextets.
+pub fn parse_v6_prefix(s : String) -> Array[Int32]? {
+  match parse_ipv6(s) {
+    Some(h) => Some(h)
+    None => {
+      let parts : Array[String] = s
+        .trim()
+        .to_owned()
+        .split(":")
+        .map(fn(x) { x.trim().to_owned() })
+        .collect()
+      guard parts.length() >= 1 && parts.length() <= 8 else { return None }
+      let out : Array[Int32] = []
+      for p in parts {
+        match parse_hextet(p) {
+          Some(v) => out.push(v)
+          None => return None
+        }
+      }
+      while out.length() < 8 {
+        out.push(0)
+      }
+      Some(out)
+    }
+  }
+}
+
+///|
+/// Derive the /64 prefix of a global IPv6 address, for `--v6-prefix auto`.
+pub fn v6_prefix_of(addr : String) -> String? {
+  match parse_ipv6(addr) {
+    Some(h) =>
+      Some(hex4(h[0]) + ":" + hex4(h[1]) + ":" + hex4(h[2]) + ":" + hex4(h[3]))
+    None => None
+  }
+}
+
+///|
+/// Every IID in the configured IPv6 pool, in ascending order.
+pub fn Config::v6_hosts(self : Config) -> Array[Int32] {
+  let out : Array[Int32] = []
+  for i = self.v6_start_iid; i <= self.v6_end_iid; i = i + 1 {
+    out.push(i)
+  }
+  out
+}
+
+///|
+/// Replace both ends of the IPv6 IID pool.
+pub fn Config::set_v6_range(self : Config, start : Int32, end : Int32) -> Unit {
+  self.v6_start_iid = start
+  self.v6_end_iid = end
+}
+
+///|
+/// True when `iid` belongs to the configured IPv6 pool.
+pub fn Config::v6_in_range(self : Config, iid : Int32) -> Bool {
+  iid >= self.v6_start_iid && iid <= self.v6_end_iid
+}
+
+///|
+/// Human-readable IPv6 pool, e.g. `240e:...::100 ~ ::244`.
+pub fn Config::v6_range_text(self : Config) -> String {
+  self.v6_prefix +
+  "::" +
+  hex4(self.v6_start_iid) +
+  " ~ ::" +
+  hex4(self.v6_end_iid)
+}
+
+///|
+/// Render eight hextets in RFC 5952 form: longest zero run compressed to `::`.
+/// Windows cmdlets such as `Get-NetIPAddress -IPAddress` match the textual
+/// address exactly, so a fully expanded address would never be found even
+/// though it is bound to the adapter.
+pub fn ipv6_text(h : Array[Int32]) -> String {
+  if h.length() != 8 {
+    return ""
+  }
+  let mut best_start = -1
+  let mut best_len = 0
+  let mut i = 0
+  while i < 8 {
+    if h[i] == 0 {
+      let mut j = i
+      while j < 8 && h[j] == 0 {
+        j = j + 1
+      }
+      if j - i > best_len {
+        best_start = i
+        best_len = j - i
+      }
+      i = j
+    } else {
+      i = i + 1
+    }
+  }
+  if best_len < 2 {
+    let parts : Array[String] = []
+    for k = 0; k < 8; k = k + 1 {
+      parts.push(hex4(h[k]))
+    }
+    return parts.join(":")
+  }
+  let parts : Array[String] = []
+  i = 0
+  while i < 8 {
+    if i == best_start {
+      parts.push("")
+      i = i + best_len
+    } else {
+      parts.push(hex4(h[i]))
+      i = i + 1
+    }
+  }
+  if parts.length() == 1 {
+    "::"
+  } else {
+    parts.join(":")
+  }
+}
+
+///|
+/// Canonical textual form of any IPv6 address the tool handles.
+pub fn canonical_ipv6(addr : String) -> String {
+  match parse_ipv6(addr) {
+    Some(h) => ipv6_text(h)
+    None => addr.trim().to_owned()
+  }
+}
+
+///|
+/// Build a full /64 address from an IID. The upper 32 IID bits stay zero,
+/// which is exactly the small-pool model this tool uses. The result is in
+/// canonical form so Windows PowerShell cmdlets can look it up later.
+pub fn Config::v6_addr(self : Config, iid : Int32) -> String {
+  match parse_v6_prefix(self.v6_prefix) {
+    Some(h) =>
+      ipv6_text([h[0], h[1], h[2], h[3], 0, 0, iid / 0x10000, iid % 0x10000])
+    None => ""
+  }
+}
+
+///|
+/// Extract the pool IID of `ip` when it lives under the configured prefix.
+pub fn Config::v6_iid_of(self : Config, ip : String) -> Int32? {
+  match parse_ipv6(ip) {
+    Some(h) => {
+      let p = parse_v6_prefix(self.v6_prefix)
+      match p {
+        Some(q) => {
+          guard h[0] == q[0] && h[1] == q[1] && h[2] == q[2] && h[3] == q[3] else {
+            return None
+          }
+          guard h[4] == 0 && h[5] == 0 else { return None }
+          guard h[6] <= 0x7FFF else { return None }
+          Some(h[6] * 0x10000 + h[7])
+        }
+        None => None
+      }
+    }
+    None => None
+  }
+}
+
+// ----- shell -----
+
+///|
+/// Thin wrapper around `moonbitlang/core/async/process`.
+///
+/// All external interaction of this tool goes through `netsh`, `arp` and
+/// `ping`, so a small, well-typed helper keeps the rest of the code free of
+/// process plumbing.
+
+///|
+/// Result of running one external command.
+pub(all) struct CmdOutput {
+  exit_code : Int32
+  stdout : String
+  stderr : String
+}
+
+///|
+/// Decode command output without ever raising.
+///
+/// Windows tools emit text in the legacy OEM code page (GBK on a Chinese
+/// system), which is not valid UTF-8, so `stdout_text()` would raise and the
+/// output would be silently lost. Everything this tool parses — IPv4
+/// addresses, MAC addresses and the `TTL=` marker — is pure ASCII, and in GBK
+/// every byte of a multi-byte character is >= 0x80. Mapping those bytes to `?`
+/// therefore preserves every token we care about while staying locale-agnostic.
+pub fn ascii_decode(b : Bytes) -> String {
+  let sb = StringBuilder()
+  for i = 0; i < b.length(); i = i + 1 {
+    let byte = b[i]
+    if byte == b'\n' || byte == b'\r' || byte == b'\t' {
+      sb.write_char(byte.to_int().unsafe_to_char())
+    } else if byte >= b'\x20' && byte < b'\x80' {
+      sb.write_char(byte.to_int().unsafe_to_char())
+    } else {
+      sb.write_char('?')
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// Run `program` with `args`, capture both streams and never raise on a
+/// non-zero exit status: callers decide what an exit code means.
+pub async fn run_capture(program : String, args : Array[String]) -> CmdOutput {
+  let r = @process.run(
+    program,
+    args,
+    stdout=@process.Collect,
+    stderr=@process.Collect,
+    accepted_exit_code=fn(_code) { true },
+  )
+  {
+    exit_code: r.exit_code,
+    stdout: ascii_decode(r.stdout_binary()),
+    stderr: ascii_decode(r.stderr_binary()),
+  }
+}
+
+///|
+/// Escape a value for use inside a PowerShell single-quoted string.
+pub fn ps_quote(s : String) -> String {
+  "'" + s.split("'").map(fn(p) { p.to_owned() }).join("''") + "'"
+}
+
+///|
+/// Run a PowerShell snippet and return its trimmed stdout.
+///
+/// Used for reading adapter state: `Get-NetIPAddress` / `Get-NetRoute` expose
+/// stable, locale-independent property names and print pure ASCII, so parsing
+/// never depends on the system language.
+pub async fn ps(script : String) -> String {
+  let out = run_capture("powershell", [
+    "-NoProfile", "-NonInteractive", "-Command", script,
+  ])
+  out.stdout.trim().to_owned()
+}
+
+///|
+/// True when the current process holds administrator rights, which `netsh
+/// interface ip set address` requires.
+pub async fn is_admin() -> Bool {
+  // `net session` also requires the LanmanServer service, which is disabled on
+  // many workstations, so its exit status is not a reliable elevation test.
+  // Ask Windows directly for the current token's administrator membership.
+  let out = ps(
+    "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+  )
+  out == "True"
+}
+
+///|
+/// Split arbitrary text into whitespace-separated tokens.
+pub fn tokenize(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let sb = StringBuilder()
+  for c in s {
+    if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+      if sb.to_string() != "" {
+        out.push(sb.to_string())
+        sb.reset()
+      }
+    } else {
+      sb.write_char(c)
+    }
+  }
+  if sb.to_string() != "" {
+    out.push(sb.to_string())
+  }
+  out
+}
+
+///|
+/// Split text into lines, tolerating both LF and CRLF endings.
+pub fn split_lines(s : String) -> Array[String] {
+  let out : Array[String] = []
+  for part in s.split("\n") {
+    out.push(part.trim().to_owned())
+  }
+  out
+}
+
+// ----- scan -----
+
+///|
+/// Free-address discovery.
+///
+/// Three signals are combined so that a host which is silent for ICMP still
+/// counts as occupied:
+///   1. the ARP cache (`arp -a`) — cheap, covers recently seen neighbours;
+///   2. an asynchronous whole-subnet ICMP sweep — one PowerShell process that
+///      fires every echo request at once, so the whole /24 resolves in well
+///      under a second;
+///   3. a per-address `ping.exe` sweep, kept as a fallback for when the fast
+///      path yields nothing at all.
+/// A candidate is only considered free when no signal claims it.
+
+///|
+/// Occupancy information gathered by one scan pass.
+pub(all) struct ScanResult {
+  /// Host octets confirmed in use anywhere in the subnet.
+  occupied : Array[Int32]
+  /// Host octets of this pool that appear free, ascending.
+  free : Array[Int32]
+  /// Per-host detail for logging: `host -> reason`.
+  reasons : Map[Int32, String]
+  /// Wall-clock cost of the scan, in milliseconds.
+  elapsed_ms : Int64
+  /// Which discovery path produced the result: `fast`, `fallback` or `none`.
+  via : String
+}
+
+///|
+/// Append `v` to `arr` only when it is not already present. This gives the
+/// scanner set semantics without using the Set collection, whose `insert` and
+/// `add` methods are each deprecated by one of the two compilers in this
+/// toolchain snapshot.
+fn set_add(arr : Array[Int32], v : Int32) -> Unit {
+  if !arr.contains(v) {
+    arr.push(v)
+  }
+}
+
+///|
+/// Parse `arp -a` output and collect host octets of this subnet that have a
+/// real hardware address.
+///
+/// Windows prints entries as `IP  MAC  TYPE`, and marks failed resolutions as
+/// `incomplete` / `无效` with a zeroed MAC. Those are not real hosts, so they
+/// are deliberately ignored.
+pub fn Config::parse_arp(self : Config, text : String) -> Map[Int32, String] {
+  let found : Map[Int32, String] = Map([])
+  for line in split_lines(text) {
+    let toks = tokenize(line)
+    // An ARP record needs at least: IP, MAC, type.
+    guard toks.length() >= 3 else { continue }
+    let host = match self.host_of(toks[0]) {
+      Some(h) => h
+      None => continue
+    }
+    let mac = toks[1]
+    // Skip broadcast/multicast style entries and unresolved addresses.
+    guard mac != "ff-ff-ff-ff-ff-ff" else { continue }
+    guard mac != "00-00-00-00-00-00" else { continue }
+    guard !mac.contains("incomplete") else { continue }
+    found[host] = "arp " + mac
+  }
+  found
+}
+
+///|
+/// Probe one address with a single short ICMP echo.
+///
+/// The exit status alone is not trustworthy: Windows can report success for a
+/// gateway-generated "host unreachable" answer, so a real reply is confirmed
+/// by looking for `TTL=` in the output.
+pub async fn probe_alive(ip : String, timeout~ : Int32 = 300) -> Bool {
+  let out = run_capture("ping", ["-n", "1", "-w", timeout.to_string(), ip])
+  if out.exit_code != 0 {
+    return false
+  }
+  out.stdout.contains("TTL=") || out.stdout.contains("ttl=")
+}
+
+///|
+/// Build the PowerShell snippet that sweeps a subnet with asynchronous ICMP.
+///
+/// Every echo request is started before any of them is awaited, so the total
+/// cost is roughly one timeout instead of `count * timeout`. `SendPingAsync`
+/// also reports a precise `Status`, which removes the need to trust the exit
+/// code or to look for a `TTL=` marker.
+fn sweep_script(
+  prefix : String,
+  first : Int32,
+  last : Int32,
+  timeout_ms : Int32,
+) -> String {
+  "$ErrorActionPreference='SilentlyContinue';" +
+  "$p=" +
+  ps_quote(prefix) +
+  ";" +
+  "$a=" +
+  first.to_string() +
+  ";$b=" +
+  last.to_string() +
+  ";" +
+  "$m=" +
+  timeout_ms.to_string() +
+  ";" +
+  "$ips=@();$ts=@();" +
+  "foreach($i in $a..$b){" +
+  "$ip=$p+'.'+$i;$ips+=$ip;" +
+  "$ts+=(New-Object System.Net.NetworkInformation.Ping).SendPingAsync($ip,$m)};" +
+  "[System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]$ts);" +
+  "for($k=0;$k -lt $ts.Count;$k++){" +
+  "try{if($ts[$k].Result.Status -eq 'Success'){$ips[$k]}}catch{}}"
+}
+
+///|
+/// Sweep `first..last` of `prefix` and return the addresses that answered.
+///
+/// One process handles the whole range; an empty result means either a truly
+/// empty subnet or a PowerShell failure, and the caller decides what to do
+/// about it.
+pub async fn subnet_sweep(
+  prefix : String,
+  first : Int32,
+  last : Int32,
+  timeout_ms : Int32,
+) -> Array[String] {
+  let out = ps(sweep_script(prefix, first, last, timeout_ms))
+  let alive : Array[String] = []
+  for line in split_lines(out) {
+    let t = line.trim().to_owned()
+    if t != "" {
+      alive.push(t)
+    }
+  }
+  alive
+}
+
+///|
+/// Legacy sweep: one `ping.exe` per address, bounded by `limit`.
+///
+/// Only used when the fast path returns nothing, because spawning a process
+/// per address costs seconds for a full subnet.
+async fn Config::sweep_pool_ping(
+  self : Config,
+  occupied : Array[Int32],
+  reasons : Map[Int32, String],
+  limit : Int32,
+) -> Unit {
+  let sem = @semaphore.Semaphore(limit)
+  @async.with_task_group(fn(tg) {
+    for host in self.hosts() {
+      tg.spawn_bg(async fn() {
+        sem.acquire()
+        defer sem.release()
+        if probe_alive(self.addr(host)) {
+          set_add(occupied, host)
+          if !reasons.contains(host) {
+            reasons[host] = "icmp reply"
+          }
+        }
+      })
+    }
+  })
+}
+
+///|
+/// Scan the subnet and classify every address of the pool.
+///
+/// The whole `/24` is swept rather than just the pool: it costs the same
+/// (one process, one timeout) and it also refreshes the ARP cache, which is
+/// what catches ICMP-silent neighbours.
+pub async fn Config::scan(
+  self : Config,
+  current_host : Int32?,
+  limit~ : Int32 = 32,
+) -> ScanResult {
+  let started = @async.now()
+  let occupied : Array[Int32] = []
+  let reasons : Map[Int32, String] = Map([])
+
+  // 1. ARP cache: instant, and catches ICMP-silent neighbours.
+  let arp_out = run_capture("arp", ["-a"])
+  for host, reason in self.parse_arp(arp_out.stdout) {
+    set_add(occupied, host)
+    reasons[host] = reason
+  }
+
+  // 2. Fast asynchronous sweep over the entire subnet.
+  let alive = subnet_sweep(self.prefix, 1, 254, self.sweep_timeout_ms)
+  for ip in alive {
+    match self.host_of(ip) {
+      Some(host) => {
+        set_add(occupied, host)
+        if !reasons.contains(host) {
+          reasons[host] = "icmp reply"
+        }
+      }
+      None => ()
+    }
+  }
+
+  // 3. A completely silent subnet is almost always a failed sweep (no
+  //    PowerShell, blocked by policy), so fall back to per-address pings.
+  let mut via = "fast"
+  if alive.length() == 0 {
+    via = "fallback"
+    self.sweep_pool_ping(occupied, reasons, limit)
+  }
+
+  // The address we are holding right now is never a candidate.
+  if current_host is Some(h) {
+    set_add(occupied, h)
+    reasons[h] = "current address"
+  }
+  // The gateway is never a candidate either, even when it answers neither ARP
+  // nor ICMP. This matters now that the default range is the whole subnet.
+  match self.host_of(self.gateway) {
+    Some(h) => {
+      set_add(occupied, h)
+      reasons[h] = "gateway"
+    }
+    None => ()
+  }
+
+  let free : Array[Int32] = []
+  for host in self.hosts() {
+    if !occupied.contains(host) {
+      free.push(host)
+    }
+  }
+  { occupied, free, reasons, elapsed_ms: @async.now() - started, via, }
+}
+
+///|
+/// How many of the occupied addresses fall inside the configured pool.
+pub fn Config::occupied_in_pool(self : Config, scan : ScanResult) -> Int32 {
+  let mut n = 0
+  for host in self.hosts() {
+    if scan.occupied.contains(host) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+///|
+/// Maximum number of random draws before the caller falls back to a full scan.
+///
+/// A mostly idle pool is solved by the first draw, so this budget is only
+/// reached on a crowded network. Keeping it small bounds the cost of guessing.
+pub let max_random_attempts : Int32 = 10
+
+///|
+/// Result of a random-probe search for one usable address.
+pub(all) struct PickResult {
+  /// Host octet that was found free; `-1` when the budget ran out.
+  host : Int32
+  /// The usable address, empty when nothing was found.
+  ip : String
+  /// How many candidates were evaluated before returning.
+  attempts : Int32
+  /// Wall-clock cost of the search, in milliseconds.
+  elapsed_ms : Int64
+  /// True when the attempt budget was used up without finding a free address.
+  /// The caller should then run the full scan.
+  exhausted : Bool
+}
+
+///|
+/// Draw random addresses from the pool and return the first one that is free.
+///
+/// This is the cheap counterpart of `Config::scan`: instead of classifying the
+/// whole subnet, it draws at most `max_probes` addresses in random order and
+/// stops at the first one that answers nothing. On a mostly idle pool that is
+/// a single probe, so the result is available in a few hundred milliseconds
+/// instead of seconds.
+///
+/// The probe budget is deliberately small: if ten random draws all turn up
+/// occupied, guessing is no longer cheaper than a full scan and the caller
+/// should switch to `Config::scan`. The budget also guarantees termination —
+/// this function can never loop forever.
+///
+/// An address counts as occupied when any of these holds:
+///   * it has a hardware address in the ARP cache (catches ICMP-silent hosts);
+///   * it is the address this machine holds right now;
+///   * it is the configured gateway;
+///   * it answers a direct ICMP echo.
+pub async fn Config::pick_free(
+  self : Config,
+  current_host : Int32?,
+  max_probes~ : Int32 = max_random_attempts,
+) -> PickResult {
+  let started = @async.now()
+
+  // Addresses already known to be taken, without spending a probe on each.
+  let blocked : Array[Int32] = []
+  let arp_out = run_capture("arp", ["-a"])
+  for host, _reason in self.parse_arp(arp_out.stdout) {
+    set_add(blocked, host)
+  }
+  if current_host is Some(h) {
+    set_add(blocked, h)
+  }
+  // Never take over the gateway, even when it sits inside the pool.
+  match self.host_of(self.gateway) {
+    Some(h) => set_add(blocked, h)
+    None => ()
+  }
+
+  // Random order over the pool: no repeats, so the search is bounded.
+  let order : Array[Int32] = []
+  for host in self.hosts() {
+    order.push(host)
+  }
+  @random.shuffle(length=order.length(), fn(a, b) {
+    let t = order[a]
+    order[a] = order[b]
+    order[b] = t
+  })
+
+  let mut attempts = 0
+  let mut probes = 0
+  for host in order {
+    attempts = attempts + 1
+    if blocked.contains(host) {
+      continue
+    }
+    probes = probes + 1
+    if !probe_alive(self.addr(host), timeout=self.sweep_timeout_ms) {
+      return {
+        host,
+        ip: self.addr(host),
+        attempts,
+        elapsed_ms: @async.now() - started,
+        exhausted: false,
+      }
+    }
+    // Ten failed guesses are enough: hand control back so the caller can run
+    // the full scan instead of continuing to guess on a crowded pool.
+    if probes >= max_probes {
+      break
+    }
+  }
+  {
+    host: -1,
+    ip: "",
+    attempts,
+    elapsed_ms: @async.now() - started,
+    exhausted: true,
+  }
+}
+
+///|
+/// Probe one IPv6 address with a short ICMP echo.
+///
+/// Windows `ping -6` prints locale-dependent text and no `TTL=` marker, so the
+/// PowerShell `.Status` is the only reliable success signal.
+pub async fn probe_alive_v6(ip : String, timeout~ : Int32 = 300) -> Bool {
+  let script = "try{$r=(New-Object System.Net.NetworkInformation.Ping).SendPingAsync(" +
+    ps_quote(ip) +
+    "," +
+    timeout.to_string() +
+    ").Result;if($r.Status -eq 'Success'){'alive'}}catch{}"
+  ps(script) == "alive"
+}
+
+///|
+/// Result of a bounded IPv6 search inside the configured /64 pool.
+pub(all) struct V6PickResult {
+  /// IID that was found free; `-1` when the pool is exhausted.
+  iid : Int32
+  /// Full IPv6 address, empty on exhaustion.
+  ip : String
+  /// Candidates examined, including known-blocked ones.
+  attempts : Int32
+  /// ICMP probes actually sent.
+  probes : Int32
+  /// Candidates rejected from the neighbour cache or address list.
+  occupied : Int32
+  /// Wall-clock cost of the search.
+  elapsed_ms : Int64
+  /// True when no usable address was found.
+  exhausted : Bool
+}
+
+///|
+/// Draw IPv6 IIDs at random, then fall back to a full sweep of the small pool.
+///
+/// A /64 cannot be scanned exhaustively, so this function only ever touches
+/// the explicitly configured IID pool. Neighbour-cache entries, addresses
+/// already bound to this adapter, and the gateway are rejected without a
+/// probe. The random phase is bounded by `max_probes`; if it runs out, the
+/// whole pool is swept once and the function returns — never a dead loop.
+pub async fn Config::pick_free_v6(
+  self : Config,
+  current_ips : Array[String],
+) -> V6PickResult {
+  let started = @async.now()
+  let blocked : Array[Int32] = []
+
+  for ip in read_v6_neighbors(self.iface) {
+    match self.v6_iid_of(ip) {
+      Some(i) => set_add(blocked, i)
+      None => ()
+    }
+  }
+  for ip in current_ips {
+    match self.v6_iid_of(ip) {
+      Some(i) => set_add(blocked, i)
+      None => ()
+    }
+  }
+  match self.v6_iid_of(self.v6_gateway) {
+    Some(i) => set_add(blocked, i)
+    None => ()
+  }
+
+  let order = self.v6_hosts()
+  @random.shuffle(length=order.length(), fn(a, b) {
+    let t = order[a]
+    order[a] = order[b]
+    order[b] = t
+  })
+
+  let mut attempts = 0
+  let mut probes = 0
+  // Phase 1: random draws, at most `max_probes` real ICMP probes.
+  for iid in order {
+    attempts = attempts + 1
+    if blocked.contains(iid) {
+      continue
+    }
+    probes = probes + 1
+    if !probe_alive_v6(self.v6_addr(iid), timeout=self.sweep_timeout_ms) {
+      return {
+        iid,
+        ip: self.v6_addr(iid),
+        attempts,
+        probes,
+        occupied: blocked.length(),
+        elapsed_ms: @async.now() - started,
+        exhausted: false,
+      }
+    }
+    if probes >= self.max_probes {
+      break
+    }
+  }
+
+  // Phase 2: the random budget failed, so classify the whole bounded pool.
+  for iid in order {
+    attempts = attempts + 1
+    if blocked.contains(iid) {
+      continue
+    }
+    probes = probes + 1
+    if !probe_alive_v6(self.v6_addr(iid), timeout=self.sweep_timeout_ms) {
+      return {
+        iid,
+        ip: self.v6_addr(iid),
+        attempts,
+        probes,
+        occupied: blocked.length(),
+        elapsed_ms: @async.now() - started,
+        exhausted: false,
+      }
+    }
+  }
+  {
+    iid: -1,
+    ip: "",
+    attempts,
+    probes,
+    occupied: blocked.length(),
+    elapsed_ms: @async.now() - started,
+    exhausted: true,
+  }
+}
+
+// ----- adapter -----
+
+///|
+/// Reading and writing the IPv4 configuration of a single adapter.
+///
+/// State is read through PowerShell (locale-independent) and written through
+/// `netsh`, which is the only interface that can change a static address.
+/// DNS is left untouched unless the user explicitly asks for static servers.
+
+///|
+/// Snapshot of the adapter's current IPv4 configuration.
+pub(all) struct AdapterState {
+  /// IPv4 address currently bound, empty when none.
+  ip : String
+  /// Host octet of `ip` when it lies inside the pool.
+  host : Int32?
+  /// Subnet mask reported by netsh, empty when unavailable.
+  mask : String
+  /// Default gateway, empty when unavailable.
+  gateway : String
+}
+
+///|
+/// Convert a CIDR prefix length into a dotted subnet mask.
+pub fn prefix_to_mask(prefix_len : Int32) -> String {
+  let parts : Array[String] = []
+  let mut remaining = prefix_len
+  let mut i = 0
+  while i < 4 {
+    let n = if remaining >= 8 {
+      255
+    } else if remaining <= 0 {
+      0
+    } else {
+      256 - (1 << (8 - remaining))
+    }
+    parts.push(n.to_string())
+    remaining = remaining - 8
+    i = i + 1
+  }
+  parts.join(".")
+}
+
+///|
+/// Read the live IPv4 configuration of `iface`.
+///
+/// `Get-NetIPAddress` / `Get-NetRoute` are used instead of parsing `netsh`
+/// output: their property names are stable across system languages, and they
+/// print pure ASCII.
+pub async fn read_adapter(iface : String, prefix : String) -> AdapterState {
+  let q = ps_quote(iface)
+  let ip = ps(
+    "(Get-NetIPAddress -InterfaceAlias " +
+    q +
+    " -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress",
+  )
+  let plen = ps(
+    "(Get-NetIPAddress -InterfaceAlias " +
+    q +
+    " -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).PrefixLength",
+  )
+  let gw = ps(
+    "(Get-NetRoute -InterfaceAlias " +
+    q +
+    " -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop",
+  )
+  let mask = match to_int_opt(plen) {
+    Some(n) if n >= 0 && n <= 32 => prefix_to_mask(n)
+    _ => ""
+  }
+  let host = host_of_prefix(ip, prefix)
+  { ip, host, mask, gateway: gw, }
+}
+
+///|
+/// Parse an integer, returning `None` for anything non-numeric.
+fn to_int_opt(s : String) -> Int32? {
+  if s == "" {
+    return None
+  }
+  let v = @string.parse_int(s) catch { _ => return None }
+  Some(v)
+}
+
+///|
+/// Host octet of `ip` when it lies inside `prefix`.
+fn host_of_prefix(ip : String, prefix : String) -> Int32? {
+  let parts = ip.split(".").collect()
+  guard parts.length() == 4 else { return None }
+  let head = [parts[0], parts[1], parts[2]]
+    .map(fn(p) { p.to_owned() })
+    .join(".")
+  guard head == prefix else { return None }
+  match to_int_opt(parts[3].to_owned()) {
+    Some(v) if v >= 0 && v <= 255 => Some(v)
+    _ => None
+  }
+}
+
+///|
+/// Apply `ip` as a static address on `iface`.
+///
+/// The mask and gateway are passed in the same call so the route table is
+/// updated atomically with the address. Returns the raw command result so the
+/// caller can log a meaningful failure.
+pub async fn apply_address(cfg : Config, ip : String) -> (Bool, String) {
+  let args = [
+    "interface",
+    "ip",
+    "set",
+    "address",
+    "name=" + cfg.iface,
+    "source=static",
+    "address=" + ip,
+    "mask=" + cfg.mask,
+    "gateway=" + cfg.gateway,
+    "gwmetric=1",
+  ]
+  let out = run_capture("netsh", args)
+  if out.exit_code == 0 {
+    (true, "")
+  } else {
+    let detail = out.stderr.trim().to_owned()
+    let msg = if detail == "" { out.stdout.trim().to_owned() } else { detail }
+    (false, msg)
+  }
+}
+
+///|
+/// Re-apply the configured DNS servers.
+///
+/// Called after every address change: a static-address switch can drop the
+/// resolver list, and an adapter with no DNS cannot resolve anything.
+pub async fn apply_dns(cfg : Config) -> (Bool, String) {
+  let mut failed = ""
+  let mut ok = true
+  for i = 0; i < cfg.dns.length(); i = i + 1 {
+    let server = cfg.dns[i]
+    // The first server replaces the list, later ones are appended.
+    let args = if i == 0 {
+      [
+        "interface",
+        "ip",
+        "set",
+        "dnsservers",
+        "name=" + cfg.iface,
+        "source=static",
+        "address=" + server,
+        "validate=no",
+      ]
+    } else {
+      [
+        "interface",
+        "ip",
+        "add",
+        "dnsservers",
+        "name=" + cfg.iface,
+        "address=" + server,
+        "index=" + (i + 1).to_string(),
+        "validate=no",
+      ]
+    }
+    let out = run_capture("netsh", args)
+    if out.exit_code != 0 {
+      ok = false
+      failed = server + ": " + out.stderr.trim().to_owned()
+    }
+  }
+  (ok, failed)
+}
+
+///|
+/// Re-apply the configured IPv6 DNS servers, if any.
+pub async fn apply_v6_dns(cfg : Config) -> (Bool, String) {
+  let mut failed = ""
+  let mut ok = true
+  for i = 0; i < cfg.v6_dns.length(); i = i + 1 {
+    let server = cfg.v6_dns[i]
+    let args = if i == 0 {
+      [
+        "interface",
+        "ipv6",
+        "set",
+        "dnsservers",
+        "name=" + cfg.iface,
+        "source=static",
+        "address=" + server,
+        "validate=no",
+      ]
+    } else {
+      [
+        "interface",
+        "ipv6",
+        "add",
+        "dnsservers",
+        "name=" + cfg.iface,
+        "address=" + server,
+        "index=" + (i + 1).to_string(),
+        "validate=no",
+      ]
+    }
+    let out = run_capture("netsh", args)
+    if out.exit_code != 0 {
+      ok = false
+      failed = server + ": " + out.stderr.trim().to_owned()
+    }
+  }
+  (ok, failed)
+}
+
+///|
+/// One non-link-local IPv6 address currently configured on the adapter.
+pub(all) struct V6AddrInfo {
+  ip : String
+  prefix_origin : String
+  suffix_origin : String
+  state : String
+}
+
+///|
+/// True for `fe80::/10` link-local and loopback addresses, which must never be
+/// touched by the rotator.
+pub fn is_link_local_v6(ip : String) -> Bool {
+  ip == "::1" ||
+  ip.has_prefix("fe8") ||
+  ip.has_prefix("fe9") ||
+  ip.has_prefix("fea") ||
+  ip.has_prefix("feb")
+}
+
+///|
+/// Read every non-link-local IPv6 address of `iface` through PowerShell.
+/// Property names are stable across Windows languages and the output is ASCII.
+pub async fn read_v6_addresses(iface : String) -> Array[V6AddrInfo] {
+  let script = "Get-NetIPAddress -InterfaceAlias " +
+    ps_quote(iface) +
+    " -AddressFamily IPv6 -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress + '|' + $_.PrefixOrigin + '|' + $_.SuffixOrigin + '|' + $_.AddressState }"
+  let out : Array[V6AddrInfo] = []
+  for line in split_lines(ps(script)) {
+    let parts : Array[StringView] = line.split("|").collect()
+    guard parts.length() == 4 else { continue }
+    let ip = parts[0].trim().to_owned()
+    guard ip != "" && !is_link_local_v6(ip) else { continue }
+    out.push({
+      ip,
+      prefix_origin: parts[1].trim().to_owned(),
+      suffix_origin: parts[2].trim().to_owned(),
+      state: parts[3].trim().to_owned(),
+    })
+  }
+  out
+}
+
+///|
+/// Read reachable IPv6 neighbours of `iface`. Unreachable cache entries are
+/// stale and must not block a candidate address.
+pub async fn read_v6_neighbors(iface : String) -> Array[String] {
+  let script = "Get-NetNeighbor -InterfaceAlias " +
+    ps_quote(iface) +
+    " -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object {$_.State -ne 'Unreachable'} | ForEach-Object {$_.IPAddress}"
+  let out : Array[String] = []
+  for line in split_lines(ps(script)) {
+    let ip = line.trim().to_owned()
+    if ip != "" && !is_link_local_v6(ip) {
+      out.push(ip)
+    }
+  }
+  out
+}
+
+///|
+/// Add a temporary static IPv6 address. `store=active` keeps it out of the
+/// persistent configuration so a reboot restores the original SLAAC setup.
+pub async fn add_v6_address(cfg : Config, ip : String) -> (Bool, String) {
+  let args = [
+    "interface",
+    "ipv6",
+    "add",
+    "address",
+    "interface=" + cfg.iface,
+    "address=" + ip + "/64",
+    "store=active",
+    "skipassource=false",
+  ]
+  let out = run_capture("netsh", args)
+  if out.exit_code == 0 {
+    (true, "")
+  } else {
+    let detail = out.stderr.trim().to_owned()
+    (false, if detail == "" { out.stdout.trim().to_owned() } else { detail })
+  }
+}
+
+///|
+/// Remove the static IPv6 address installed by the previous cycle.
+pub async fn delete_v6_address(cfg : Config, ip : String) -> (Bool, String) {
+  let args = [
+    "interface",
+    "ipv6",
+    "delete",
+    "address",
+    "interface=" + cfg.iface,
+    "address=" + ip,
+    "store=active",
+  ]
+  let out = run_capture("netsh", args)
+  if out.exit_code == 0 {
+    (true, "")
+  } else {
+    let detail = out.stderr.trim().to_owned()
+    (false, if detail == "" { out.stdout.trim().to_owned() } else { detail })
+  }
+}
+
+///|
+/// Deprecate an existing SLAAC / privacy address so new connections prefer
+/// the static address we just installed. The address stays bound, so existing
+/// connections are not severed.
+pub async fn deprecate_v6_address(cfg : Config, ip : String) -> (Bool, String) {
+  let args = [
+    "interface",
+    "ipv6",
+    "set",
+    "address",
+    "interface=" + cfg.iface,
+    "address=" + ip,
+    "preferredlifetime=0",
+    "store=active",
+  ]
+  let out = run_capture("netsh", args)
+  if out.exit_code == 0 {
+    (true, "")
+  } else {
+    let detail = out.stderr.trim().to_owned()
+    (false, if detail == "" { out.stdout.trim().to_owned() } else { detail })
+  }
+}
+
+///|
+/// Wait for duplicate-address detection to finish. `Tentative` means DAD is
+/// still running; `Duplicate` / `Invalid` mean the address cannot be used.
+pub async fn wait_v6_dad(
+  iface : String,
+  ip : String,
+  timeout_ms : Int32,
+) -> Bool {
+  let script = "(Get-NetIPAddress -InterfaceAlias " +
+    ps_quote(iface) +
+    " -IPAddress " +
+    ps_quote(canonical_ipv6(ip)) +
+    " -ErrorAction SilentlyContinue).AddressState"
+  let mut waited = 0
+  while waited <= timeout_ms {
+    let state = ps(script)
+    if state == "Preferred" || state == "Deprecated" {
+      return true
+    }
+    if state == "Duplicate" || state == "Invalid" {
+      return false
+    }
+    @async.sleep(100)
+    waited = waited + 100
+  }
+  false
+}
+
+///|
+/// Final address state after waiting at most `timeout_ms`. Unlike
+/// `wait_v6_dad`, this returns the raw state so callers can tell a genuine
+/// `Duplicate` from a mere timeout. The poll loop runs inside one PowerShell
+/// process, so waiting costs milliseconds instead of one process launch per
+/// 100 ms tick.
+pub async fn v6_dad_state(
+  iface : String,
+  ip : String,
+  timeout_ms : Int32,
+) -> String {
+  let script = "$end=(Get-Date).AddMilliseconds(" +
+    timeout_ms.to_string() +
+    ");$s='';do{$a=Get-NetIPAddress -InterfaceAlias " +
+    ps_quote(iface) +
+    " -IPAddress " +
+    ps_quote(canonical_ipv6(ip)) +
+    " -ErrorAction SilentlyContinue;if($a){$s=[string]$a.AddressState};" +
+    "if($s -eq 'Preferred' -or $s -eq 'Deprecated' -or $s -eq 'Duplicate'" +
+    " -or $s -eq 'Invalid'){break};Start-Sleep -Milliseconds 100}" +
+    "while((Get-Date) -lt $end);$s"
+  ps(script)
+}
+
+///|
+/// Current `DadTransmits` of the interface (normally 1).
+pub async fn v6_dad_transmits(iface : String) -> Int32 {
+  let script = "[string](Get-NetIPInterface -InterfaceAlias " +
+    ps_quote(iface) +
+    " -AddressFamily IPv6 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty DadTransmits)"
+  let s = ps(script)
+  let n = @string.parse_int(s) catch { _ => 1 }
+  if n >= 0 {
+    n
+  } else {
+    1
+  }
+}
+
+///|
+/// Temporarily set `DadTransmits` on the interface. `0` makes a newly added
+/// address Preferred without neighbor solicitation, which is needed on links
+/// where the upstream device answers DAD for every address in the prefix.
+pub async fn set_v6_dad_transmits(iface : String, n : Int32) -> Bool {
+  let out = run_capture("netsh", [
+    "interface",
+    "ipv6",
+    "set",
+    "interface",
+    iface,
+    "dadtransmits=" + n.to_string(),
+    "store=active",
+  ])
+  out.exit_code == 0
+}
+
+// ----- log -----
+
+///|
+/// Logging that writes to the console and to a rolling file, so a long
+/// unattended run leaves an audit trail of every address change.
+
+///|
+/// Console output can be muted while a full-screen UI (the monitor) owns the
+/// terminal. File logging always stays on.
+pub(all) struct LogCtrl {
+  mut quiet : Bool
+}
+
+///|
+pub let log_ctrl : LogCtrl = { quiet: false, }
+
+///|
+/// Last rotation event, shared with the monitor so it can surface address
+/// changes on screen while console logging is muted.
+pub(all) struct StatusSlot {
+  mut last_event : String
+}
+
+///|
+pub let status_slot : StatusSlot = { last_event: "", }
+
+///|
+let log_path : String = "ipflip.log"
+
+///|
+/// Render a wall-clock timestamp for a log line.
+///
+/// `Get-Date` is used rather than `%DATE% %TIME%`: the latter is rendered in the
+/// system locale (and therefore garbled under a non-UTF-8 code page), while an
+/// explicit format string is always plain ASCII.
+async fn timestamp() -> String {
+  let t = ps("Get-Date -Format 'yyyy-MM-dd HH:mm:ss'")
+  if t == "" {
+    "--"
+  } else {
+    t
+  }
+}
+
+///|
+/// Write one line to both stdout and the log file.
+pub async fn log(msg : String) -> Unit {
+  let line = "[" + timestamp() + "] " + msg
+  if !log_ctrl.quiet {
+    println(line)
+  }
+  @fs.write_text(log_path, line + "\r\n", append=true) catch {
+    // Logging must never break the rotation loop.
+    _ => ()
+  }
+}
+
+// ----- block -----
+
+///|
+/// Remote endpoint blocking.
+///
+/// The monitor can identify which process talks to which peer, but a block has
+/// to survive process restarts. Windows Defender Firewall is the right layer:
+/// an outbound rule for one remote address and TCP port stops new requests
+/// from every process, and can be removed later without touching the adapter.
+///
+/// Existing TCP connections are not torn down by a firewall rule, so blocking
+/// also kills the processes that currently own a matching connection unless
+/// `--block-keep` is supplied.
+
+///|
+/// One remote TCP endpoint. Port `0` means every TCP port.
+pub(all) struct RemoteEndpoint {
+  addr : String
+  port : Int32
+}
+
+///|
+/// Human-readable, bracketed form used by the monitor and by the CLI help.
+pub fn RemoteEndpoint::text(self : RemoteEndpoint) -> String {
+  let a = self.addr
+  let host = if a.contains(":") { "[" + a + "]" } else { a }
+  if self.port == 0 {
+    host
+  } else {
+    host + ":" + self.port.to_string()
+  }
+}
+
+///|
+/// Strip a zone index so `fe80::1%12` can be compared with `fe80::1`.
+fn bare_ip(s : String) -> String {
+  let parts : Array[StringView] = s.trim().split("%").collect()
+  parts[0].to_owned()
+}
+
+///|
+/// True when two addresses denote the same host. IPv6 is compared hextet by
+/// hextet so compressed and expanded spellings match.
+pub fn same_ip(a0 : String, b0 : String) -> Bool {
+  let a = bare_ip(a0)
+  let b = bare_ip(b0)
+  if a.equal_ignore_ascii_case(b) {
+    return true
+  }
+  match parse_ipv6(a) {
+    Some(x) =>
+      match parse_ipv6(b) {
+        Some(y) => {
+          if x.length() != y.length() {
+            return false
+          }
+          for i = 0; i < x.length(); i = i + 1 {
+            if x[i] != y[i] {
+              return false
+            }
+          }
+          true
+        }
+        None => false
+      }
+    None => false
+  }
+}
+
+///|
+/// True when a connection belongs to `ep`. A zero port matches any port.
+pub fn endpoint_matches(
+  ep : RemoteEndpoint,
+  addr : String,
+  port : Int32,
+) -> Bool {
+  (ep.port == 0 || ep.port == port) && same_ip(ep.addr, addr)
+}
+
+///|
+/// Canonical address passed to `netsh`: IPv6 is expanded to eight hextets so
+/// that no compressed form is ever misread as a port specification.
+fn canonical_ip(addr : String) -> String {
+  match parse_ipv6(bare_ip(addr)) {
+    Some(h) => {
+      let out = StringBuilder()
+      for i = 0; i < h.length(); i = i + 1 {
+        if i > 0 {
+          out.write_char(':')
+        }
+        out.write_string(hex4(h[i]))
+      }
+      out.to_string()
+    }
+    None => addr.trim().to_owned()
+  }
+}
+
+///|
+/// Parse one decimal octet of an IPv4 address.
+fn parse_octet(s : String) -> Int32? {
+  let v = @string.parse_int(s) catch { _ => return None }
+  if v >= 0 && v <= 255 {
+    Some(v)
+  } else {
+    None
+  }
+}
+
+///|
+/// True for a dotted-quad IPv4 address with octets in 0~255.
+fn is_ipv4(s : String) -> Bool {
+  let parts : Array[String] = s
+    .split(".")
+    .map(fn(x) { x.trim().to_owned() })
+    .collect()
+  if parts.length() != 4 {
+    return false
+  }
+  for p in parts {
+    match parse_octet(p) {
+      Some(_) => ()
+      None => return false
+    }
+  }
+  true
+}
+
+///|
+/// Parse a port. `*` and `any` mean every TCP port.
+fn parse_port(s : String) -> Int32? {
+  let t = s.trim().to_owned()
+  if t == "*" || t.equal_ignore_ascii_case("any") {
+    return Some(0)
+  }
+  let v = @string.parse_int(t) catch { _ => return None }
+  if v >= 0 && v <= 65535 {
+    Some(v)
+  } else {
+    None
+  }
+}
+
+///|
+/// Parse an endpoint specification:
+///   `[240e:930:c300:100::98]:443`  bracketed IPv6 with a port
+///   `[240e:930:c300:100::98]`      bracketed IPv6, every port
+///   `192.168.1.8:443`              IPv4 with a port
+///   `1.2.3.4` / `240e::98`         one host, every port
+///   `*:443` / `any`                every host, one port / every port
+pub fn parse_remote_endpoint(spec : String) -> Result[RemoteEndpoint, String] {
+  let s = spec.trim().to_owned()
+  if s == "" {
+    return Err("empty endpoint")
+  }
+  if s.has_prefix("[") {
+    let cs = s.to_array()
+    let mut close = -1
+    for i = 1; i < cs.length(); i = i + 1 {
+      if cs[i] == ']' {
+        close = i
+        break
+      }
+    }
+    guard close > 1 else { return Err("endpoint is missing ']': " + spec) }
+    let addr = s[1:close]
+    guard parse_ipv6(addr.to_owned()) is Some(_) else {
+      return Err("invalid IPv6 address in endpoint: " + spec)
+    }
+    let rest = s[close + 1:].to_owned()
+    let port = if rest == "" {
+      0
+    } else if rest.has_prefix(":") {
+      match parse_port(rest[1:].to_owned()) {
+        Some(p) => p
+        None => return Err("invalid endpoint port: " + spec)
+      }
+    } else {
+      return Err("expected '[ipv6]:port', got " + spec)
+    }
+    return Ok({ addr: canonical_ip(addr.to_owned()), port, })
+  }
+  let parts : Array[String] = s
+    .split(":")
+    .map(fn(x) { x.trim().to_owned() })
+    .collect()
+  if parts.length() == 2 {
+    let host = parts[0]
+    if host == "*" || host.equal_ignore_ascii_case("any") {
+      match parse_port(parts[1]) {
+        Some(p) => return Ok({ addr: "any", port: p, })
+        None => return Err("invalid endpoint port: " + spec)
+      }
+    }
+    if is_ipv4(host) {
+      match parse_port(parts[1]) {
+        Some(p) => return Ok({ addr: host, port: p, })
+        None => return Err("invalid endpoint port: " + spec)
+      }
+    }
+    // A bare IPv6 address with a trailing port is ambiguous; insist on the
+    // bracket form so `::98:443` is never silently changed into port 443.
+    return Err("use [ipv6]:port for IPv6 endpoints: " + spec)
+  }
+  if parts.length() > 2 {
+    guard parse_ipv6(s) is Some(_) else {
+      return Err("invalid endpoint: " + spec)
+    }
+    return Ok({ addr: canonical_ip(s), port: 0, })
+  }
+  let host = parts[0]
+  if host == "*" || host.equal_ignore_ascii_case("any") {
+    return Ok({ addr: "any", port: 0, })
+  }
+  if is_ipv4(host) {
+    return Ok({ addr: host, port: 0, })
+  }
+  Err("invalid endpoint: " + spec)
+}
+
+///|
+/// Deterministic, ASCII-only rule name derived from the endpoint.
+pub fn rule_name(ep : RemoteEndpoint) -> String {
+  let sb = StringBuilder()
+  sb.write_string("ipflip-block-")
+  for c in ep.addr {
+    let n = c.to_int()
+    if (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) {
+      sb.write_char(c)
+    } else {
+      sb.write_char('-')
+    }
+  }
+  sb.write_string("-")
+  sb.write_string(if ep.port == 0 { "any" } else { ep.port.to_string() })
+  sb.to_string()
+}
+
+///|
+/// Last path component, accepting both Windows and POSIX separators.
+fn program_basename(path : String) -> String {
+  let parts : Array[StringView] = path.split("\\").collect()
+  let mut last = parts[0]
+  for p in parts {
+    let segs : Array[StringView] = p.split("/").collect()
+    for s in segs {
+      last = s
+    }
+  }
+  last.to_owned()
+}
+
+///|
+/// ASCII-only, stable firewall rule name for one executable path. The short
+/// checksum keeps executables with the same base name distinct.
+pub fn program_rule_name(path : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string("ipflip-in-")
+  for c in program_basename(path) {
+    let n = c.to_int()
+    if (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) {
+      sb.write_char(c)
+    } else {
+      sb.write_char('-')
+    }
+  }
+  let mut h = 5381
+  for c in path {
+    h = (h % 30011 * 33 + c.to_int()) % 1000000007
+  }
+  sb.write_string("-")
+  sb.write_string(h.to_string())
+  sb.to_string()
+}
+
+///|
+/// One inbound block target. A path produces a program rule; otherwise the
+/// TCP/UDP ports the process currently listens on are blocked instead.
+pub(all) struct InboundTarget {
+  path : String
+  tcp_ports : Array[Int32]
+  udp_ports : Array[Int32]
+  label : String
+}
+
+///|
+/// Human-readable summary used by `--dry-run` and by the rule helpers.
+pub fn InboundTarget::detail(self : InboundTarget) -> String {
+  if self.path != "" {
+    self.path
+  } else {
+    let parts : Array[String] = []
+    for p in self.tcp_ports {
+      parts.push("TCP " + p.to_string())
+    }
+    for p in self.udp_ports {
+      parts.push("UDP " + p.to_string())
+    }
+    self.label + " [" + parts.join(",") + "]"
+  }
+}
+
+///|
+/// Executable path of a running PID. Empty means the process exited or the
+/// path is protected, in which case a program rule cannot be built.
+async fn pid_executable(pid : Int32) -> String {
+  let script = "$p=Get-CimInstance Win32_Process -Filter \"ProcessId=" +
+    pid.to_string() +
+    "\" -ErrorAction SilentlyContinue;if($p){[string]$p.ExecutablePath}"
+  ps(script)
+}
+
+///|
+/// Listening ports of a PID, prefixed with `T` for TCP and `U` for UDP.
+/// Used as a fallback when the executable path is unavailable -- exactly the
+/// case where the monitor shows `?` instead of a process name.
+async fn pid_listen_ports(pid : Int32) -> (Array[Int32], Array[Int32]) {
+  let script = "$id=" +
+    pid.to_string() +
+    ";" +
+    "$t=@(Get-NetTCPConnection -OwningProcess $id -State Listen -ErrorAction SilentlyContinue | ForEach-Object {$_.LocalPort} | Sort-Object -Unique);" +
+    "$u=@(Get-NetUDPEndpoint -OwningProcess $id -ErrorAction SilentlyContinue | ForEach-Object {$_.LocalPort} | Sort-Object -Unique);" +
+    "foreach($p in $t){\"T$p\"};foreach($p in $u){\"U$p\"}"
+  let tcp : Array[Int32] = []
+  let udp : Array[Int32] = []
+  for line in split_lines(ps(script)) {
+    if line.length() > 1 {
+      let port = @string.parse_int(line[1:].to_owned()) catch { _ => -1 }
+      if port >= 1 && port <= 65535 {
+        if line.has_prefix("T") {
+          tcp.push(port)
+        } else if line.has_prefix("U") {
+          udp.push(port)
+        }
+      }
+    }
+  }
+  (tcp, udp)
+}
+
+///|
+/// Distinct executable paths of running processes with a given name. The
+/// comparison ignores case and the `.exe` suffix is optional.
+async fn named_executables(name : String) -> Array[String] {
+  let script = "$w=" +
+    ps_quote(name) +
+    ";$w2=$w;if($w2 -notlike '*.exe'){$w2=\"$w2.exe\"};" +
+    "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |" +
+    " Where-Object { $_.Name -ieq $w -or $_.Name -ieq $w2 } |" +
+    " ForEach-Object { [string]$_.ExecutablePath } | Sort-Object -Unique"
+  let out : Array[String] = []
+  for line in split_lines(ps(script)) {
+    if line != "" {
+      out.push(line)
+    }
+  }
+  out
+}
+
+///|
+/// Resolve a CLI spec to inbound targets. A spec containing a separator is a
+/// path verbatim; digits are a PID; anything else is a process name. When a
+/// PID's executable path is unreadable, its listening ports are used instead.
+async fn resolve_inbound(spec : String) -> Result[Array[InboundTarget], String] {
+  let s = spec.trim().to_owned()
+  if s == "" {
+    return Err("empty process specification")
+  }
+  if s.contains("\\") || s.contains("/") {
+    return Ok([{ path: s, tcp_ports: [], udp_ports: [], label: s, }])
+  }
+  let mut digits = s.length() > 0
+  for c in s {
+    let n = c.to_int()
+    if n < 48 || n > 57 {
+      digits = false
+    }
+  }
+  if digits {
+    let pid = @string.parse_int(s) catch {
+      _ => return Err("invalid PID: " + s)
+    }
+    let path = pid_executable(pid)
+    if path != "" {
+      return Ok([{ path, tcp_ports: [], udp_ports: [], label: path, }])
+    }
+    let (tcp, udp) = pid_listen_ports(pid)
+    if tcp.length() == 0 && udp.length() == 0 {
+      return Err("PID " + s + " has exited or has no listening ports")
+    }
+    return Ok([
+      {
+        path: "",
+        tcp_ports: tcp,
+        udp_ports: udp,
+        label: "PID " + s + " listening ports",
+      },
+    ])
+  }
+  let paths = named_executables(s)
+  if paths.length() == 0 {
+    return Err("no running process named " + s)
+  }
+  let out : Array[InboundTarget] = []
+  for path in paths {
+    out.push({ path, tcp_ports: [], udp_ports: [], label: path, })
+  }
+  Ok(out)
+}
+
+///|
+/// Ask netsh whether a rule exists. Its output is localized and decoded to
+/// `?` on a Chinese system, but the exit status is stable.
+async fn rule_exists(name : String) -> Bool {
+  let out = run_capture("netsh", [
+    "advfirewall",
+    "firewall",
+    "show",
+    "rule",
+    "name=" + name,
+  ])
+  out.exit_code == 0
+}
+
+///|
+/// Install one outbound block rule. Existing ipflip rules with the same name
+/// are replaced so repeated commands are idempotent.
+pub async fn add_block(ep : RemoteEndpoint) -> Result[String, String] {
+  guard is_admin() else {
+    return Err("blocking requires an elevated shell (Run as administrator)")
+  }
+  let name = rule_name(ep)
+  if rule_exists(name) {
+    let gone = run_capture("netsh", [
+      "advfirewall",
+      "firewall",
+      "delete",
+      "rule",
+      "name=" + name,
+    ])
+    guard gone.exit_code == 0 else {
+      return Err("failed to replace firewall rule " + name)
+    }
+  }
+  let addr = if ep.addr == "any" { "any" } else { canonical_ip(ep.addr) }
+  let out = run_capture("netsh", [
+    "advfirewall",
+    "firewall",
+    "add",
+    "rule",
+    "name=" + name,
+    "dir=out",
+    "action=block",
+    "protocol=TCP",
+    "remoteip=" + addr,
+    "remoteport=" + (if ep.port == 0 { "any" } else { ep.port.to_string() }),
+    "profile=any",
+    "enable=yes",
+  ])
+  if out.exit_code == 0 {
+    Ok("blocked " + ep.text())
+  } else {
+    let detail = out.stderr.trim().to_owned()
+    Err(
+      "failed to block " +
+      ep.text() +
+      (if detail == "" { "" } else { ": " + detail }),
+    )
+  }
+}
+
+///|
+/// Remove one outbound block rule.
+pub async fn remove_block(ep : RemoteEndpoint) -> Result[String, String] {
+  guard is_admin() else {
+    return Err("unblocking requires an elevated shell (Run as administrator)")
+  }
+  let name = rule_name(ep)
+  guard rule_exists(name) else { return Ok("not blocked: " + ep.text()) }
+  let out = run_capture("netsh", [
+    "advfirewall",
+    "firewall",
+    "delete",
+    "rule",
+    "name=" + name,
+  ])
+  if out.exit_code == 0 {
+    Ok("unblocked " + ep.text())
+  } else {
+    Err("failed to unblock " + ep.text())
+  }
+}
+
+///|
+/// Install an inbound block rule for one executable. The rule is keyed to the
+/// program path, not the current PID, so it survives process restarts.
+pub async fn add_inbound_block(path : String) -> Result[String, String] {
+  guard is_admin() else {
+    return Err("blocking requires an elevated shell (Run as administrator)")
+  }
+  let name = program_rule_name(path)
+  if rule_exists(name) {
+    let gone = run_capture("netsh", [
+      "advfirewall",
+      "firewall",
+      "delete",
+      "rule",
+      "name=" + name,
+    ])
+    guard gone.exit_code == 0 else {
+      return Err("failed to replace firewall rule " + name)
+    }
+  }
+  let out = run_capture("netsh", [
+    "advfirewall",
+    "firewall",
+    "add",
+    "rule",
+    "name=" + name,
+    "dir=in",
+    "action=block",
+    "program=" + path,
+    "profile=any",
+    "enable=yes",
+  ])
+  if out.exit_code == 0 {
+    Ok("inbound blocked: " + path)
+  } else {
+    let detail = out.stderr.trim().to_owned()
+    Err(
+      "failed to block inbound for " +
+      path +
+      (if detail == "" { "" } else { ": " + detail }),
+    )
+  }
+}
+
+///|
+/// Remove the inbound block rule for one executable.
+pub async fn remove_inbound_block(path : String) -> Result[String, String] {
+  guard is_admin() else {
+    return Err("unblocking requires an elevated shell (Run as administrator)")
+  }
+  let name = program_rule_name(path)
+  guard rule_exists(name) else { return Ok("inbound not blocked: " + path) }
+  let out = run_capture("netsh", [
+    "advfirewall",
+    "firewall",
+    "delete",
+    "rule",
+    "name=" + name,
+  ])
+  if out.exit_code == 0 {
+    Ok("inbound unblocked: " + path)
+  } else {
+    Err("failed to unblock inbound for " + path)
+  }
+}
+
+///|
+/// Rule name for one local port, with the protocol encoded in the prefix.
+fn port_rule_name(proto : String, port : Int32) -> String {
+  "ipflip-in-" + proto + port.to_string()
+}
+
+///|
+/// Install or replace one inbound port rule.
+async fn set_port_rule(proto : String, port : Int32) -> Result[String, String] {
+  let name = port_rule_name(proto, port)
+  if rule_exists(name) {
+    let gone = run_capture("netsh", [
+      "advfirewall",
+      "firewall",
+      "delete",
+      "rule",
+      "name=" + name,
+    ])
+    guard gone.exit_code == 0 else {
+      return Err("failed to replace firewall rule " + name)
+    }
+  }
+  let out = run_capture("netsh", [
+    "advfirewall",
+    "firewall",
+    "add",
+    "rule",
+    "name=" + name,
+    "dir=in",
+    "action=block",
+    "protocol=" + (if proto == "t" { "TCP" } else { "UDP" }),
+    "localport=" + port.to_string(),
+    "profile=any",
+    "enable=yes",
+  ])
+  if out.exit_code == 0 {
+    Ok(name)
+  } else {
+    Err("failed to add " + name)
+  }
+}
+
+///|
+/// Remove one inbound port rule, if present.
+async fn clear_port_rule(
+  proto : String,
+  port : Int32,
+) -> Result[String, String] {
+  let name = port_rule_name(proto, port)
+  guard rule_exists(name) else { return Ok("") }
+  let out = run_capture("netsh", [
+    "advfirewall",
+    "firewall",
+    "delete",
+    "rule",
+    "name=" + name,
+  ])
+  if out.exit_code == 0 {
+    Ok(name)
+  } else {
+    Err("failed to remove " + name)
+  }
+}
+
+///|
+/// Apply an inbound target: a program rule when the executable is known,
+/// otherwise rules for the ports the process listens on.
+pub async fn add_inbound_target(t : InboundTarget) -> Result[String, String] {
+  if t.path != "" {
+    return add_inbound_block(t.path)
+  }
+  guard is_admin() else {
+    return Err("blocking requires an elevated shell (Run as administrator)")
+  }
+  let added : Array[String] = []
+  for p in t.tcp_ports {
+    match set_port_rule("t", p) {
+      Ok(n) => added.push(n)
+      Err(m) => return Err(m)
+    }
+  }
+  for p in t.udp_ports {
+    match set_port_rule("u", p) {
+      Ok(n) => added.push(n)
+      Err(m) => return Err(m)
+    }
+  }
+  Ok("inbound blocked: " + t.label + " (" + added.join(",") + ")")
+}
+
+///|
+/// Remove an inbound target's rules.
+pub async fn remove_inbound_target(t : InboundTarget) -> Result[String, String] {
+  if t.path != "" {
+    return remove_inbound_block(t.path)
+  }
+  guard is_admin() else {
+    return Err("unblocking requires an elevated shell (Run as administrator)")
+  }
+  let removed : Array[String] = []
+  for p in t.tcp_ports {
+    match clear_port_rule("t", p) {
+      Ok(n) => if n != "" { removed.push(n) }
+      Err(m) => return Err(m)
+    }
+  }
+  for p in t.udp_ports {
+    match clear_port_rule("u", p) {
+      Ok(n) => if n != "" { removed.push(n) }
+      Err(m) => return Err(m)
+    }
+  }
+  Ok("inbound unblocked: " + t.label + " (" + removed.join(",") + ")")
+}
+
+///|
+/// List ipflip firewall rules currently installed.
+pub async fn list_blocks() -> Array[String] {
+  let out = run_capture("netsh", [
+    "advfirewall", "firewall", "show", "rule", "name=all",
+  ])
+  let seen : Array[String] = []
+  for line in split_lines(out.stdout) {
+    let t = line.trim().to_owned()
+    let ipflip_rule = t.contains("ipflip-block-") || t.contains("ipflip-in-")
+    if ipflip_rule && !seen.contains(t) {
+      seen.push(t)
+    }
+  }
+  seen
+}
+
+///|
+/// Apply all firewall actions requested on the command line.
+///
+/// Unblocks run first, then blocks, then an optional rule listing. With
+/// `--dry-run` nothing is changed: the intended endpoints are printed instead.
+pub async fn apply_blocks(cfg : Config) -> Unit {
+  for ep in cfg.unblock_endpoints {
+    if cfg.dry_run {
+      println("dry-run: would unblock " + ep.text())
+    } else {
+      match remove_block(ep) {
+        Ok(msg) => println(msg)
+        Err(msg) => println("error: " + msg)
+      }
+    }
+  }
+  for spec in cfg.unblock_inbound {
+    match resolve_inbound(spec) {
+      Ok(targets) =>
+        for t in targets {
+          if cfg.dry_run {
+            println("dry-run: would unblock inbound for " + t.detail())
+          } else {
+            match remove_inbound_target(t) {
+              Ok(msg) => println(msg)
+              Err(msg) => println("error: " + msg)
+            }
+          }
+        }
+      Err(msg) => println("error: " + msg)
+    }
+  }
+  for ep in cfg.blocked_endpoints {
+    if cfg.dry_run {
+      println("dry-run: would block " + ep.text())
+    } else {
+      match add_block(ep) {
+        Ok(msg) => {
+          println(msg)
+          if !cfg.block_keep_existing {
+            let endpoints : Array[RemoteEndpoint] = [ep]
+            for line in kill_matching(endpoints) {
+              println("  " + line)
+            }
+          }
+        }
+        Err(msg) => println("error: " + msg)
+      }
+    }
+  }
+  for spec in cfg.block_inbound {
+    match resolve_inbound(spec) {
+      Ok(targets) =>
+        for t in targets {
+          if cfg.dry_run {
+            println("dry-run: would block inbound for " + t.detail())
+          } else {
+            match add_inbound_target(t) {
+              Ok(msg) => println(msg)
+              Err(msg) => println("error: " + msg)
+            }
+          }
+        }
+      Err(msg) => println("error: " + msg)
+    }
+  }
+  if cfg.list_blocks {
+    let rules = list_blocks()
+    if rules.length() == 0 {
+      println("no ipflip firewall rules")
+    } else {
+      println("ipflip firewall rules:")
+      for rule in rules {
+        println("  " + rule)
+      }
+    }
+  }
+}
+
+///|
+/// Kill the processes that currently own a connection to any of `endpoints`.
+/// A firewall rule only stops new packets; this makes the block immediate.
+pub async fn kill_matching(endpoints : Array[RemoteEndpoint]) -> Array[String] {
+  let killed : Array[String] = []
+  let pids : Array[Int32] = []
+  for c in collect_conns(false) {
+    let mut hit = false
+    for ep in endpoints {
+      if endpoint_matches(ep, c.remote_addr, c.remote_port) {
+        hit = true
+      }
+    }
+    if hit && c.pid > 4 && !pids.contains(c.pid) {
+      pids.push(c.pid)
+    }
+  }
+  for pid in pids {
+    let out = run_capture("taskkill", ["/PID", pid.to_string(), "/F"])
+    if out.exit_code == 0 {
+      killed.push("killed PID " + pid.to_string())
+    } else {
+      killed.push("kill failed for PID " + pid.to_string())
+    }
+  }
+  killed
+}
+
+// ----- monitor -----
+
+///|
+/// Live outbound-connection monitor.
+///
+/// Windows does not expose per-process network byte counters through a stable
+/// public API, so this view separates two things that are often confused:
+/// global adapter throughput (TX/RX bytes per second) and per-process outbound
+/// TCP connections (ports and remote endpoints). The table is htop-like: it
+/// refreshes in place and lets the user kill a process with `k`.
+
+///|
+/// One outbound TCP connection owned by a process.
+pub(all) struct Conn {
+  pid : Int32
+  name : String
+  local_addr : String
+  local_port : Int32
+  remote_addr : String
+  remote_port : Int32
+  state : String
+  age_s : Int32
+}
+
+///|
+/// PIDs with a live connection to one of the explicitly blocked endpoints.
+pub fn blocked_pids(
+  conns : Array[Conn],
+  endpoints : Array[RemoteEndpoint],
+) -> Array[Int32] {
+  let out : Array[Int32] = []
+  for c in conns {
+    let mut hit = false
+    for ep in endpoints {
+      if endpoint_matches(ep, c.remote_addr, c.remote_port) {
+        hit = true
+      }
+    }
+    if hit && !out.contains(c.pid) {
+      out.push(c.pid)
+    }
+  }
+  out
+}
+
+///|
+/// Cumulative byte counters of one adapter.
+pub(all) struct IfaceStat {
+  name : String
+  sent : Int64
+  recv : Int64
+}
+
+///|
+/// Per-process aggregate shown in the table.
+pub(all) struct ProcRow {
+  mut pid : Int32
+  mut name : String
+  mut conns : Int32
+  mut established : Int32
+  mut ports : Array[Int32]
+  mut remotes : Array[String]
+  mut age_s : Int32
+}
+
+///|
+/// Mutable buffer filled by the background key-reader process.
+priv struct KeyState {
+  mut pending : String
+}
+
+///|
+fn to_i32(s : String) -> Int32 {
+  @string.parse_int(s.trim()) catch {
+    _ => 0
+  }
+}
+
+///|
+fn to_i64(s : String) -> Int64 {
+  @string.parse_int64(s.trim()) catch {
+    _ => 0
+  }
+}
+
+///|
+fn starts_ci(s : StringView, p : StringView) -> Bool {
+  if s.length() < p.length() {
+    false
+  } else {
+    s[:p.length()].equal_ignore_ascii_case(p)
+  }
+}
+
+///|
+/// False for loopback, private LAN, link-local and unique-local destinations.
+fn is_external(addr : String) -> Bool {
+  let a = addr.trim()
+  if a == "" || a == "0.0.0.0" || a == "::" || a == "127.0.0.1" || a == "::1" {
+    return false
+  }
+  if starts_ci(a, "127.") || starts_ci(a, "10.") || starts_ci(a, "192.168.") {
+    return false
+  }
+  if starts_ci(a, "169.254.") ||
+    starts_ci(a, "fe80") ||
+    starts_ci(a, "fc") ||
+    starts_ci(a, "fd") ||
+    starts_ci(a, "ff") {
+    return false
+  }
+  if starts_ci(a, "172.") {
+    let parts = a.split(".").collect()
+    if parts.length() >= 2 {
+      let second = to_i32(parts[1].to_owned())
+      if second >= 16 && second <= 31 {
+        return false
+      }
+    }
+  }
+  true
+}
+
+///|
+/// Read the current outbound TCP connections via Get-NetTCPConnection.
+pub async fn collect_conns(external_only : Bool) -> Array[Conn] {
+  let script = "$skip=@('127.0.0.1','::1','0.0.0.0','::');" +
+    "Get-NetTCPConnection | Where-Object { $_.State -in @('Established','SynSent','CloseWait') -and $_.RemoteAddress -notin $skip } | ForEach-Object {" +
+    "$p=Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue;" +
+    "$n=if($p){$p.ProcessName}else{'?'};" +
+    "$age=0;if($_.CreationTime -and $_.CreationTime -ne [datetime]::MinValue){$age=[int]((Get-Date)-$_.CreationTime).TotalSeconds};" +
+    "\"$($_.OwningProcess)|$n|$($_.LocalAddress)|$($_.LocalPort)|$($_.RemoteAddress)|$($_.RemotePort)|$($_.State)|$age\"" +
+    "}"
+  let out = ps(script)
+  let conns : Array[Conn] = []
+  for line in split_lines(out) {
+    let f : Array[StringView] = line.split("|").collect()
+    if f.length() >= 8 {
+      let c = {
+        pid: to_i32(f[0].to_owned()),
+        name: f[1].to_owned(),
+        local_addr: f[2].to_owned(),
+        local_port: to_i32(f[3].to_owned()),
+        remote_addr: f[4].to_owned(),
+        remote_port: to_i32(f[5].to_owned()),
+        state: f[6].to_owned(),
+        age_s: to_i32(f[7].to_owned()),
+      }
+      if !external_only || is_external(c.remote_addr) {
+        conns.push(c)
+      }
+    }
+  }
+  conns
+}
+
+///|
+/// PIDs that read the clipboard within the last `window_ms`, from the
+/// `Microsoft-Windows-Kernel-Clipboard/Operational` event log (event 706).
+///
+/// Event 706 stores the caller PID in a structured property, so no parsing of
+/// localized Chinese/English message text is needed. The log query is fast
+/// (~80 ms) and reading it does not itself touch the clipboard.
+pub async fn read_clipboard_readers(window_ms : Int32) -> Array[Int32] {
+  let w = if window_ms < 1000 { 1000 } else { window_ms }
+  let script = "$cut=(Get-Date).AddMilliseconds(-" +
+    w.to_string() +
+    ");" +
+    "Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Kernel-Clipboard/Operational';Id=706;StartTime=$cut}" +
+    " -ErrorAction SilentlyContinue | ForEach-Object { $_.Properties[0].Value }"
+  let pids : Array[Int32] = []
+  for line in split_lines(ps(script)) {
+    let pid = to_i32(line)
+    if pid > 0 && !pids.contains(pid) {
+      pids.push(pid)
+    }
+  }
+  pids
+}
+
+///|
+/// Read cumulative sent/received bytes of every adapter.
+pub async fn read_iface_stats() -> Array[IfaceStat] {
+  let script = "Get-NetAdapterStatistics | ForEach-Object { \"$($_.Name)|$($_.SentBytes)|$($_.ReceivedBytes)\" }"
+  let out = ps(script)
+  let stats : Array[IfaceStat] = []
+  for line in split_lines(out) {
+    let f : Array[StringView] = line.split("|").collect()
+    if f.length() >= 3 {
+      stats.push({
+        name: f[0].to_owned(),
+        sent: to_i64(f[1].to_owned()),
+        recv: to_i64(f[2].to_owned()),
+      })
+    }
+  }
+  stats
+}
+
+///|
+fn total_sent(stats : Array[IfaceStat]) -> Int64 {
+  let mut t = 0L
+  for s in stats {
+    t = t + s.sent
+  }
+  t
+}
+
+///|
+fn total_recv(stats : Array[IfaceStat]) -> Int64 {
+  let mut t = 0L
+  for s in stats {
+    t = t + s.recv
+  }
+  t
+}
+
+///|
+/// Group connections by owning PID. `by_conns` selects the sort column.
+pub fn aggregate(conns : Array[Conn], by_conns : Bool) -> Array[ProcRow] {
+  let rows : Array[ProcRow] = []
+  for c in conns {
+    let mut idx = -1
+    for i = 0; i < rows.length(); i = i + 1 {
+      if rows[i].pid == c.pid {
+        idx = i
+      }
+    }
+    if idx < 0 {
+      rows.push({
+        pid: c.pid,
+        name: c.name,
+        conns: 0,
+        established: 0,
+        ports: [],
+        remotes: [],
+        age_s: c.age_s,
+      })
+      idx = rows.length() - 1
+    }
+    let row = rows[idx]
+    row.conns = row.conns + 1
+    if c.state == "Established" {
+      row.established = row.established + 1
+    }
+    if c.age_s > row.age_s {
+      row.age_s = c.age_s
+    }
+    if row.ports.length() < 4 && !row.ports.contains(c.local_port) {
+      row.ports.push(c.local_port)
+    }
+    let ep = if c.remote_addr.contains(":") {
+      "[" + c.remote_addr + "]:" + c.remote_port.to_string()
+    } else {
+      c.remote_addr + ":" + c.remote_port.to_string()
+    }
+    if row.remotes.length() < 3 && !row.remotes.contains(ep) {
+      row.remotes.push(ep)
+    }
+  }
+  rows.sort_by(fn(a, b) {
+    if by_conns {
+      if a.conns == b.conns {
+        a.pid - b.pid
+      } else {
+        b.conns - a.conns
+      }
+    } else {
+      a.pid - b.pid
+    }
+  })
+  rows
+}
+
+///|
+fn clip(s : String, w : Int32) -> String {
+  if s.length() <= w {
+    s
+  } else {
+    s[:w].to_owned()
+  }
+}
+
+///|
+fn pad(s : String, w : Int32) -> String {
+  let t = clip(s, w)
+  t + " ".repeat(w - t.length())
+}
+
+///|
+fn fmt_rate(v : Int64) -> String {
+  let x = if v < 0L { 0L } else { v }
+  if x < 1024L {
+    x.to_string() + " B/s"
+  } else if x < 1_048_576L {
+    (x / 1024L).to_string() + " KB/s"
+  } else {
+    (x / 1_048_576L).to_string() + " MB/s"
+  }
+}
+
+///|
+fn table_text(
+  rows : Array[ProcRow],
+  limit : Int32,
+  top : Int32,
+  selected : Int32,
+  clip_pids : Array[Int32],
+  blocked : Array[Int32],
+) -> String {
+  let mut out = " PID    PROCESS           CONNS  LOCAL PORTS       REMOTE ENDPOINT                                 AGE   CLIP  BLOCK\n" +
+    "------  ----------------  -----  ----------------  ------------------------------------------  ----  ----  -----\n"
+  let mut available = rows.length() - top
+  if available < 0 {
+    available = 0
+  }
+  let n = if available < limit { available } else { limit }
+  for i = 0; i < n; i = i + 1 {
+    let idx = top + i
+    let r = rows[idx]
+    let ports = r.ports.map(fn(p) { p.to_string() }).join(",")
+    let remote = if r.remotes.length() == 0 { "-" } else { r.remotes[0] }
+    let line = pad(r.pid.to_string(), 6) +
+      "  " +
+      pad(r.name, 16) +
+      "  " +
+      pad(r.conns.to_string(), 5) +
+      "  " +
+      pad(ports, 16) +
+      "  " +
+      pad(remote, 42) +
+      "  " +
+      r.age_s.to_string() +
+      "s" +
+      (if clip_pids.contains(r.pid) { "  CLIP" } else { "     " }) +
+      (if blocked.contains(r.pid) { "  BLOCK" } else { "" })
+    let clip_read = clip_pids.contains(r.pid)
+    let is_blocked = blocked.contains(r.pid)
+    if clip_read || is_blocked {
+      // Red foreground marks a clipboard reader or a process connected to a
+      // firewall-blocked endpoint. Reverse video still wins for selection.
+      if idx == selected {
+        out = out + "\u001b[31;7m" + line + "\u001b[0m\n"
+      } else {
+        out = out + "\u001b[31m" + line + "\u001b[0m\n"
+      }
+    } else if idx == selected {
+      out = out + "\u001b[7m" + line + "\u001b[0m\n"
+    } else {
+      out = out + line + "\n"
+    }
+  }
+  if n == 0 {
+    out = out + "  (no outbound TCP connections)\n"
+  }
+  out
+}
+
+///|
+/// Render one full-screen frame.
+fn render(
+  rows : Array[ProcRow],
+  conn_count : Int32,
+  tx : Int64,
+  rx : Int64,
+  ifaces : Int32,
+  clock : String,
+  scope : String,
+  sort_name : String,
+  status : String,
+  prompt : Int32,
+  kill_buf : String,
+  top : Int32,
+  selected : Int32,
+  current_ip : String,
+  current_v6 : String,
+  rotate_on : Bool,
+  v6_on : Bool,
+  last_event : String,
+  clip_count : Int32,
+  tx_alert_bps : Int64,
+  clip_pids : Array[Int32],
+  blocked : Array[Int32],
+) -> String {
+  let mut out = "\u001b[2J\u001b[H\u001b[?25l"
+  out = out +
+    "ipflip netmon  |  " +
+    clock +
+    "  |  refresh 1s  |  scope=" +
+    scope +
+    "  |  sort=" +
+    sort_name +
+    "\n"
+  let tx_text = if tx_alert_bps > 0L && tx >= tx_alert_bps {
+    "\u001b[31m" + fmt_rate(tx) + "\u001b[0m"
+  } else {
+    fmt_rate(tx)
+  }
+  out = out +
+    "TX " +
+    tx_text +
+    "   RX " +
+    fmt_rate(rx) +
+    "   adapters " +
+    ifaces.to_string() +
+    "   outbound TCP " +
+    conn_count.to_string() +
+    "   processes " +
+    rows.length().to_string() +
+    "\n"
+  out = out +
+    "   IPv4 " +
+    (if current_ip == "" { "(none)" } else { current_ip }) +
+    "   IPv6 " +
+    (if current_v6 == "" { "(none)" } else { current_v6 }) +
+    "   rotate=" +
+    (if rotate_on { "on" } else { "off" }) +
+    "   v6=" +
+    (if v6_on { "on" } else { "off" }) +
+    "\n"
+  out = out +
+    "   last change: " +
+    (if last_event == "" { "(none yet)" } else { last_event }) +
+    (if clip_count > 0 {
+      "   \u001b[31mCLIP-READ+OUT " + clip_count.to_string() + "\u001b[0m"
+    } else {
+      ""
+    }) +
+    (if blocked.length() > 0 {
+      "   \u001b[31mBLOCKED+OUT " + blocked.length().to_string() + "\u001b[0m"
+    } else {
+      ""
+    }) +
+    "\n"
+  out = out +
+    "----------------------------------------------------------------------------------------------------------------------------\n"
+  out = out + table_text(rows, 18, top, selected, clip_pids, blocked)
+  if prompt == 1 {
+    out = out + "\nkill PID or #row: " + kill_buf + "_"
+  } else if prompt == 2 {
+    out = out + "\nkill PID " + kill_buf + "? [y/N] "
+  } else {
+    out = out + "\n" + status
+  }
+  out = out +
+    "\n\nup/down select   k/F9 kill   p PID   s sort   a scope   r refresh   q quit\n"
+  out
+}
+
+///|
+/// Take the next queued key, if any.
+fn take_key(keys : KeyState) -> Char? {
+  if keys.pending == "" {
+    return None
+  }
+  let cs = keys.pending.to_array()
+  let sb = StringBuilder()
+  for i = 1; i < cs.length(); i = i + 1 {
+    sb.write_char(cs[i])
+  }
+  keys.pending = sb.to_string()
+  Some(cs[0])
+}
+
+///|
+/// Kill a PID with taskkill. System PIDs are refused.
+async fn kill_pid(pid : Int32) -> String {
+  if pid <= 4 {
+    return "refusing to kill system PID " + pid.to_string()
+  }
+  let out = run_capture("taskkill", ["/PID", pid.to_string(), "/F"])
+  if out.exit_code == 0 {
+    "killed PID " + pid.to_string()
+  } else {
+    let msg = out.stderr.trim().to_owned()
+    "kill failed: " +
+    (if msg == "" { "access denied or no such process" } else { msg })
+  }
+}
+
+///|
+/// One PowerShell call for the two small header values, instead of three
+/// separate calls through read_adapter plus another one for the clock.
+async fn read_monitor_meta(iface : String) -> (String, String, String) {
+  let q = ps_quote(iface)
+  let script = "$c=Get-Date -Format 'HH:mm:ss';" +
+    "$i=(Get-NetIPAddress -InterfaceAlias " +
+    q +
+    " -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress;" +
+    "$v=(Get-NetIPAddress -InterfaceAlias " +
+    q +
+    " -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object {$_.IPAddress -notlike 'fe80*'}" +
+    " | Sort-Object {if($_.PrefixOrigin -eq 'Manual'){0}else{1}} | Select-Object -First 1).IPAddress;" +
+    "\"$c|$i|$v\""
+  let lines = split_lines(ps(script))
+  if lines.length() == 0 {
+    return ("--", "", "")
+  }
+  let f : Array[StringView] = lines[0].split("|").collect()
+  if f.length() >= 3 {
+    (f[0].to_owned(), f[1].to_owned(), f[2].to_owned())
+  } else if f.length() == 2 {
+    (f[0].to_owned(), f[1].to_owned(), "")
+  } else {
+    (lines[0], "", "")
+  }
+}
+
+///|
+/// Enable ANSI escape processing on legacy Windows consoles so the selected
+/// row is actually shown in reverse video instead of printing raw escape text.
+async fn enable_vt() -> Unit {
+  let script = "$sig='[DllImport(\"kernel32.dll\")] public static extern bool SetConsoleMode(IntPtr h,uint m);" +
+    "[DllImport(\"kernel32.dll\")] public static extern bool GetConsoleMode(IntPtr h,ref uint m);" +
+    "[DllImport(\"kernel32.dll\")] public static extern IntPtr GetStdHandle(int n);';" +
+    "$t=Add-Type -MemberDefinition $sig -Name Vt -Namespace Ipflip -PassThru;" +
+    "$h=$t::GetStdHandle(-11);$m=[uint32]0;" +
+    "if($t::GetConsoleMode($h,[ref]$m)){[void]$t::SetConsoleMode($h,($m -bor 0x4))}"
+  let _ = ps(script)
+}
+
+///|
+/// Interactive htop-style monitor. Arrows select a row; `k`/`F9` kills it.
+pub async fn run_monitor(
+  refresh_ms : Int32,
+  external_only : Bool,
+  rotate_cfg : Config?,
+  iface : String,
+  clip_alert : Bool,
+  clip_window_ms : Int32,
+  tx_alert_bps : Int64,
+  blocked_endpoints : Array[RemoteEndpoint],
+) -> Unit {
+  let rotate_on = rotate_cfg is Some(_)
+  let v6_on = match rotate_cfg {
+    Some(c) => c.v6_enabled
+    None => false
+  }
+  log_ctrl.quiet = rotate_on
+  if rotate_on {
+    log("monitor: rotation worker started")
+  }
+  enable_vt()
+  @async.with_task_group() <| group => {
+    match rotate_cfg {
+      Some(rcfg) => group.spawn_bg() <| () => { run_loop(rcfg) }
+      None => ()
+    }
+    let keys = KeyState::{ pending: "", }
+    let expr = "while($true){try{if([Console]::KeyAvailable){" +
+      "$k=[Console]::ReadKey($true);" +
+      "$c=$k.KeyChar;" +
+      "switch([int]$k.Key){" +
+      "38{$c=[char]'U'}40{$c=[char]'D'}36{$c=[char]'H'}35{$c=[char]'E'}120{$c=[char]'F'}}" +
+      "if($c -ne [char]0){[Console]::Out.Write($c);[Console]::Out.Flush()}" +
+      "}else{Start-Sleep -Milliseconds 40}}catch{break}}"
+    group.spawn_bg() <| () => {
+      let child = @process.spawn(
+        group,
+        "powershell",
+        ["-NoProfile", "-Command", expr],
+        stdout=Collect,
+        stderr=Collect,
+      )
+      defer child.stdout.close()
+      defer child.stderr.close()
+      while child.stdout.text.read() is Some(s) {
+        keys.pending = keys.pending + s
+      }
+    }
+    let mut prev = read_iface_stats()
+    let mut prev_t = @async.now()
+    let mut tx = 0L
+    let mut rx = 0L
+    let mut scope_external = external_only
+    let mut by_conns = true
+    let mut selected = 0
+    let mut top = 0
+    let mut prompt = 0
+    let mut kill_buf = ""
+    let mut status = "up/down to select, k or F9 to kill"
+    let mut running = true
+    while running {
+      let conns = collect_conns(scope_external)
+      let rows = aggregate(conns, by_conns)
+      let blocked = blocked_pids(conns, blocked_endpoints)
+      let max_row = rows.length() - 1
+      if max_row < 0 {
+        selected = 0
+        top = 0
+      } else {
+        if selected > max_row {
+          selected = max_row
+        }
+        if selected < 0 {
+          selected = 0
+        }
+        if selected < top {
+          top = selected
+        }
+        if selected >= top + 18 {
+          top = selected - 17
+        }
+      }
+      let now = @async.now()
+      let stats = read_iface_stats()
+      let dt = now - prev_t
+      if dt > 0L {
+        tx = (total_sent(stats) - total_sent(prev)) * 1000L / dt
+        rx = (total_recv(stats) - total_recv(prev)) * 1000L / dt
+      }
+      prev = stats
+      prev_t = now
+      let (clock, current_ip, current_v6) = read_monitor_meta(iface)
+      let clip_pids = if clip_alert {
+        read_clipboard_readers(clip_window_ms)
+      } else {
+        []
+      }
+      // Only count readers that actually have outbound links: those are the
+      // rows rendered in red. Plain clipboard reads (local copy/paste) stay
+      // out of the alert count.
+      let mut clip_count = 0
+      for r in rows {
+        if clip_pids.contains(r.pid) {
+          clip_count = clip_count + 1
+        }
+      }
+      let scope = if scope_external { "external" } else { "all" }
+      let sort_name = if by_conns { "conns" } else { "pid" }
+      println(
+        render(
+          rows,
+          conns.length(),
+          tx,
+          rx,
+          prev.length(),
+          clock,
+          scope,
+          sort_name,
+          status,
+          prompt,
+          kill_buf,
+          top,
+          selected,
+          current_ip,
+          current_v6,
+          rotate_on,
+          v6_on,
+          status_slot.last_event,
+          clip_count,
+          tx_alert_bps,
+          clip_pids,
+          blocked,
+        ),
+      )
+      let mut deadline = @async.now() + refresh_ms.to_int64()
+      while @async.now() < deadline && running {
+        match take_key(keys) {
+          None => @async.sleep(25)
+          Some(c) => {
+            let code = c.to_int()
+            if prompt == 0 {
+              if code == 113 || code == 81 || code == 3 {
+                running = false
+              } else if code == 85 || code == 117 {
+                if selected > 0 {
+                  selected = selected - 1
+                }
+                deadline = @async.now()
+              } else if code == 68 || code == 100 {
+                if max_row >= 0 && selected < max_row {
+                  selected = selected + 1
+                }
+                deadline = @async.now()
+              } else if code == 72 || code == 104 {
+                selected = 0
+                deadline = @async.now()
+              } else if code == 69 || code == 101 {
+                if max_row >= 0 {
+                  selected = max_row
+                }
+                deadline = @async.now()
+              } else if code == 107 || code == 75 || code == 70 || code == 102 {
+                if rows.length() > 0 {
+                  kill_buf = rows[selected].pid.to_string()
+                  prompt = 2
+                } else {
+                  status = "no row to kill"
+                }
+                deadline = @async.now()
+              } else if code == 112 || code == 80 {
+                prompt = 1
+                kill_buf = ""
+                deadline = @async.now()
+              } else if code == 115 || code == 83 {
+                by_conns = !by_conns
+                selected = 0
+                top = 0
+                deadline = @async.now()
+              } else if code == 97 || code == 65 {
+                scope_external = !scope_external
+                selected = 0
+                top = 0
+                deadline = @async.now()
+              } else if code == 114 || code == 82 {
+                deadline = @async.now()
+              }
+            } else if prompt == 1 {
+              if code == 13 || code == 10 {
+                let buf = kill_buf.trim().to_owned()
+                let pid = if buf.has_prefix("#") {
+                  let idx = to_i32(buf[1:].to_owned())
+                  if idx >= 1 && idx <= rows.length() {
+                    rows[idx - 1].pid
+                  } else {
+                    0
+                  }
+                } else {
+                  to_i32(buf)
+                }
+                if pid > 0 {
+                  prompt = 2
+                  deadline = @async.now()
+                } else {
+                  status = "invalid PID or row number"
+                  prompt = 0
+                  kill_buf = ""
+                  deadline = @async.now()
+                }
+              } else if code == 27 {
+                prompt = 0
+                kill_buf = ""
+                deadline = @async.now()
+              } else if code == 8 || code == 127 {
+                if kill_buf.length() > 0 {
+                  kill_buf = kill_buf[:kill_buf.length() - 1].to_owned()
+                }
+                deadline = @async.now()
+              } else if (code >= 48 && code <= 57) || code == 35 {
+                let sb = StringBuilder()
+                sb.write_string(kill_buf)
+                sb.write_char(c)
+                kill_buf = sb.to_string()
+                deadline = @async.now()
+              }
+            } else if code == 121 || code == 89 {
+              status = kill_pid(to_i32(kill_buf))
+              prompt = 0
+              kill_buf = ""
+              deadline = @async.now()
+            } else if code == 110 || code == 78 || code == 27 || code == 13 {
+              status = "kill cancelled"
+              prompt = 0
+              kill_buf = ""
+              deadline = @async.now()
+            }
+          }
+        }
+      }
+    }
+  }
+  println("\u001b[?25h\u001b[2J\u001b[H")
+  log_ctrl.quiet = false
+}
+
+///|
+/// One-shot snapshot for scripting and for verifying the data collection.
+pub async fn run_monitor_once(
+  external_only : Bool,
+  clip_alert : Bool,
+  clip_window_ms : Int32,
+  tx_alert_bps : Int64,
+  blocked_endpoints : Array[RemoteEndpoint],
+) -> Unit {
+  let conns = collect_conns(external_only)
+  let rows = aggregate(conns, true)
+  let blocked = blocked_pids(conns, blocked_endpoints)
+  let before = read_iface_stats()
+  let t0 = @async.now()
+  @async.sleep(500)
+  let after = read_iface_stats()
+  let dt = @async.now() - t0
+  let tx = if dt > 0L {
+    (total_sent(after) - total_sent(before)) * 1000L / dt
+  } else {
+    0L
+  }
+  let rx = if dt > 0L {
+    (total_recv(after) - total_recv(before)) * 1000L / dt
+  } else {
+    0L
+  }
+  let clip_pids = if clip_alert {
+    read_clipboard_readers(clip_window_ms)
+  } else {
+    []
+  }
+  let mut clip_count = 0
+  for r in rows {
+    if clip_pids.contains(r.pid) {
+      clip_count = clip_count + 1
+    }
+  }
+  let scope = if external_only { "external" } else { "all" }
+  let tx_text = if tx_alert_bps > 0L && tx >= tx_alert_bps {
+    "\u001b[31m" + fmt_rate(tx) + "\u001b[0m"
+  } else {
+    fmt_rate(tx)
+  }
+  println("ipflip netmon - one-shot outbound snapshot")
+  println(
+    "scope=" +
+    scope +
+    "  TX=" +
+    tx_text +
+    "  RX=" +
+    fmt_rate(rx) +
+    "  TCP=" +
+    conns.length().to_string() +
+    "  processes=" +
+    rows.length().to_string(),
+  )
+  if clip_alert {
+    println(
+      "clipboard-readers(last " +
+      clip_window_ms.to_string() +
+      "ms) with outbound links=" +
+      clip_count.to_string() +
+      "  (red rows in table)",
+    )
+  }
+  if blocked.length() > 0 {
+    println(
+      "blocked-endpoint processes=" +
+      blocked.length().to_string() +
+      "  (red rows in table)",
+    )
+  }
+  println("")
+  println(table_text(rows, 50, 0, -1, clip_pids, blocked))
+}
+
+// ----- rotate -----
+
+///|
+/// The rotation loop: find a free address, apply it, wait, repeat.
+///
+/// Two discovery strategies are available. The default draws random addresses
+/// from the pool and stops at the first one that answers nothing, which costs
+/// a few hundred milliseconds. `--full-scan` classifies the whole subnet
+/// first and then picks from the free list, which is slower but sees every
+/// live host.
+
+///|
+/// Outcome of a single rotation attempt.
+pub(all) enum Outcome {
+  /// Address was changed to `ip`.
+  Changed(String)
+  /// The pool had no usable address; the adapter was left untouched.
+  NoFreeAddress
+  /// A free address was picked but applying it failed.
+  ApplyFailed(String, String)
+}
+
+///|
+/// How many candidates to re-probe before giving up on a cycle.
+let max_candidate_attempts : Int32 = 5
+
+///|
+/// Draw one value from an inclusive millisecond range. A degenerate range
+/// (`min == max`) always yields that fixed value.
+fn sample_ms(range : DurationRange?) -> Int32 {
+  match range {
+    Some(r) =>
+      if r.max_ms <= r.min_ms {
+        r.min_ms
+      } else {
+        let width = r.max_ms - r.min_ms + 1
+        r.min_ms + @random.int32(limit=width)
+      }
+    None => 0
+  }
+}
+
+///|
+/// Perform one rotation: find a free address and apply it.
+///
+/// The pool is always re-examined immediately before the change, never reused
+/// from an earlier cycle: a cached "free" list goes stale within seconds on a
+/// live network.
+pub async fn rotate_once(cfg : Config) -> Outcome {
+  let state = read_adapter(cfg.iface, cfg.prefix)
+  if cfg.full_scan {
+    rotate_with_scan(cfg, state)
+  } else {
+    rotate_with_pick(cfg, state)
+  }
+}
+
+///|
+/// Apply `ip`, then confirm the adapter really took it.
+///
+/// Shared by both discovery strategies so the write path cannot drift apart.
+async fn commit(cfg : Config, ip : String, host : Int32) -> Outcome {
+  if cfg.dry_run {
+    log("dry-run: would set " + ip + " (host " + host.to_string() + ")")
+    return Changed(ip)
+  }
+
+  let (ok, err) = apply_address(cfg, ip)
+  if !ok {
+    return ApplyFailed(ip, err)
+  }
+
+  // DNS is only touched when the user asked for it explicitly.
+  if cfg.dns.length() > 0 {
+    let (dns_ok, dns_err) = apply_dns(cfg)
+    if !dns_ok {
+      log("warn: DNS not fully applied -> " + dns_err)
+    }
+  }
+
+  // Confirm the adapter really took the new address.
+  let after = read_adapter(cfg.iface, cfg.prefix)
+  if after.ip != ip {
+    return ApplyFailed(ip, "adapter reports " + after.ip + " after change")
+  }
+  Changed(ip)
+}
+
+///|
+/// Default strategy: draw random addresses until one is free, then apply it.
+///
+/// `pick_free` probes each candidate and returns the first one that stays
+/// silent, so its own probe is already the last check before the change —
+/// there is no stale list in between. The loop inside `pick_free` visits every
+/// candidate at most once, so an exhausted pool terminates the cycle instead
+/// of spinning.
+async fn rotate_with_pick(cfg : Config, state : AdapterState) -> Outcome {
+  let pick = cfg.pick_free(state.host, max_probes=cfg.max_probes)
+
+  if pick.exhausted {
+    log(
+      "pick: no free address in " +
+      pick.attempts.to_string() +
+      " random probes (" +
+      pick.elapsed_ms.to_string() +
+      " ms); falling back to full scan",
+    )
+    // Ten failed guesses are the hand-off point: stop guessing and classify
+    // the whole subnet instead. The fallback has its own bounded candidate
+    // loop, so a cycle can never spin forever.
+    return rotate_with_scan(cfg, state)
+  }
+
+  log(
+    "pick: " +
+    pick.ip +
+    " free after " +
+    pick.attempts.to_string() +
+    " candidate(s) (" +
+    pick.elapsed_ms.to_string() +
+    " ms)",
+  )
+  commit(cfg, pick.ip, pick.host)
+}
+
+///|
+/// Optional strategy (`--full-scan`): classify the whole subnet, then apply.
+///
+/// The free list is shuffled so successive addresses stay unpredictable, and
+/// each candidate is re-probed right before it is applied because the sweep
+/// takes long enough for a host to appear meanwhile.
+async fn rotate_with_scan(cfg : Config, state : AdapterState) -> Outcome {
+  let scan = cfg.scan(state.host)
+
+  log(
+    "scan: " +
+    scan.free.length().to_string() +
+    " free / " +
+    cfg.occupied_in_pool(scan).to_string() +
+    " occupied in pool, " +
+    scan.occupied.length().to_string() +
+    " live in " +
+    cfg.prefix +
+    ".0/24 (" +
+    scan.via +
+    ", " +
+    scan.elapsed_ms.to_string() +
+    " ms)",
+  )
+
+  if scan.free.length() == 0 {
+    return NoFreeAddress
+  }
+
+  // Shuffle candidate positions so successive addresses are unpredictable.
+  let order : Array[Int32] = []
+  for i = 0; i < scan.free.length(); i = i + 1 {
+    order.push(i)
+  }
+  @random.shuffle(length=order.length(), fn(a, b) {
+    let t = order[a]
+    order[a] = order[b]
+    order[b] = t
+  })
+
+  let attempts = if scan.free.length() < max_candidate_attempts {
+    scan.free.length()
+  } else {
+    max_candidate_attempts
+  }
+
+  for n = 0; n < attempts; n = n + 1 {
+    let host = scan.free[order[n]]
+    let ip = cfg.addr(host)
+
+    // Guard against a host that appeared between the scan and the apply.
+    if probe_alive(ip, timeout=cfg.sweep_timeout_ms) {
+      log("skip " + ip + ": occupied since the scan, trying another address")
+      continue
+    }
+    return commit(cfg, ip, host)
+  }
+  NoFreeAddress
+}
+
+///|
+/// Rotate the IPv6 side once, in parallel with the IPv4 side.
+///
+/// The address is added as a temporary static address, checked by DAD, and
+/// then every other preferred address on the adapter is deprecated so new
+/// connections actually use the freshly picked source. The previous managed
+/// address is deleted; link-local and default routes are never touched.
+pub async fn rotate_v6_once(cfg : Config, previous : String?) -> Outcome {
+  let addrs = read_v6_addresses(cfg.iface)
+  let current : Array[String] = []
+  for a in addrs {
+    current.push(a.ip)
+  }
+  let pick = cfg.pick_free_v6(current)
+  log(
+    "v6 pick: " +
+    (if pick.exhausted { "(none)" } else { pick.ip }) +
+    " after " +
+    pick.attempts.to_string() +
+    " candidate(s), " +
+    pick.probes.to_string() +
+    " probe(s), " +
+    pick.occupied.to_string() +
+    " occupied (" +
+    pick.elapsed_ms.to_string() +
+    " ms)",
+  )
+  if pick.exhausted {
+    log("v6: no free IID in " + cfg.v6_range_text())
+    return NoFreeAddress
+  }
+
+  if cfg.dry_run {
+    log("v6 dry-run: would add " + pick.ip)
+    for a in addrs {
+      if a.ip != pick.ip && a.state == "Preferred" {
+        log("v6 dry-run: would deprecate " + a.ip)
+      }
+    }
+    match previous {
+      Some(ip) if ip != pick.ip => log("v6 dry-run: would delete " + ip)
+      _ => ()
+    }
+    return Changed(pick.ip)
+  }
+
+  let (ok, err) = add_v6_address(cfg, pick.ip)
+  if !ok {
+    return ApplyFailed(pick.ip, err)
+  }
+  let mut state = v6_dad_state(cfg.iface, pick.ip, 2000)
+  let mut usable = state == "Preferred" || state == "Deprecated"
+  if !usable {
+    // Some ISP links answer neighbor solicitations for every address in the
+    // delegated /64, so DAD always reports Duplicate even for a free address.
+    // Retry once with DAD disabled on this interface, then restore the setting.
+    log(
+      "v6 DAD state=" +
+      (if state == "" { "none" } else { state }) +
+      " for " +
+      pick.ip +
+      "; retrying with dadtransmits=0",
+    )
+    let original_dad = v6_dad_transmits(cfg.iface)
+    if set_v6_dad_transmits(cfg.iface, 0) {
+      let _ = delete_v6_address(cfg, pick.ip)
+      let (again_ok, again_err) = add_v6_address(cfg, pick.ip)
+      if again_ok {
+        state = v6_dad_state(cfg.iface, pick.ip, 1000)
+        usable = state == "Preferred" ||
+          state == "Deprecated" ||
+          state == "Tentative"
+      } else {
+        log("v6 re-add failed: " + again_err)
+      }
+      if !set_v6_dad_transmits(cfg.iface, original_dad) {
+        log("warn: could not restore DadTransmits=" + original_dad.to_string())
+      }
+    } else {
+      log("warn: could not disable DAD on " + cfg.iface)
+    }
+  }
+  if !usable {
+    let _ = delete_v6_address(cfg, pick.ip)
+    return ApplyFailed(
+      pick.ip,
+      "DAD state " + (if state == "" { "none" } else { state }),
+    )
+  }
+  if cfg.v6_dns.length() > 0 {
+    let (dns_ok, dns_err) = apply_v6_dns(cfg)
+    if !dns_ok {
+      log("warn: IPv6 DNS not fully applied -> " + dns_err)
+    }
+  }
+
+  // Deprecate the old SLAAC/temporary addresses so the new static address
+  // becomes the preferred source for new connections.
+  for a in read_v6_addresses(cfg.iface) {
+    if a.ip != pick.ip && a.state == "Preferred" {
+      let (d_ok, d_err) = deprecate_v6_address(cfg, a.ip)
+      if d_ok {
+        log("v6 deprecate: " + a.ip)
+      } else {
+        log("warn: could not deprecate " + a.ip + ": " + d_err)
+      }
+    }
+  }
+
+  // Remove this tool's previous address, plus any stale static address left
+  // in the pool by an earlier run.
+  let after = read_v6_addresses(cfg.iface)
+  for a in after {
+    let owned = match previous {
+      Some(ip) => a.ip == ip
+      None => false
+    }
+    let in_pool = match cfg.v6_iid_of(a.ip) {
+      Some(i) => cfg.v6_in_range(i)
+      None => false
+    }
+    let stale = a.prefix_origin == "Manual" && in_pool
+    if a.ip != pick.ip && (owned || stale) {
+      let (del_ok, del_err) = delete_v6_address(cfg, a.ip)
+      if del_ok {
+        log("v6 delete: " + a.ip)
+      } else {
+        log("warn: could not delete " + a.ip + ": " + del_err)
+      }
+    }
+  }
+  Changed(pick.ip)
+}
+
+///|
+/// Run the rotator until `max_changes` is reached (forever when `0`).
+pub async fn run_loop(original : Config) -> Unit {
+  let cfg = original
+  if !cfg.dry_run && !is_admin() {
+    log("FATAL: administrator rights are required to change the IP address.")
+    log(
+      "       Re-run this tool from an elevated (Run as administrator) shell.",
+    )
+    return
+  }
+
+  if cfg.v6_enabled && cfg.v6_prefix == "auto" {
+    let mut found = ""
+    for a in read_v6_addresses(cfg.iface) {
+      if found == "" &&
+        (a.prefix_origin == "RouterAdvertisement" || a.prefix_origin == "DHCP") {
+        match v6_prefix_of(a.ip) {
+          Some(p) => found = p
+          None => ()
+        }
+      }
+    }
+    if found == "" {
+      // IPv6 is best-effort: a machine without global IPv6 must not lose
+      // IPv4 rotation just because --with-rotate implies --v6.
+      log(
+        "warn: could not auto-detect a global IPv6 /64 prefix; IPv6 disabled (pass --v6-prefix to force).",
+      )
+      cfg.v6_enabled = false
+    } else {
+      cfg.v6_prefix = found
+    }
+  }
+  if cfg.v6_enabled &&
+    (cfg.v6_prefix == "" || parse_v6_prefix(cfg.v6_prefix) is None) {
+    log(
+      "warn: --v6 needs a valid /64 prefix, e.g. --v6-prefix 240e:331:2463:f700; IPv6 disabled.",
+    )
+    cfg.v6_enabled = false
+  }
+  if cfg.v6_enabled && cfg.v6_start_iid > cfg.v6_end_iid {
+    log("warn: --v6-range start exceeds end; IPv6 disabled.")
+    cfg.v6_enabled = false
+  }
+
+  let state = read_adapter(cfg.iface, cfg.prefix)
+  if state.ip == "" {
+    log("FATAL: no IPv4 address found on adapter '" + cfg.iface + "'.")
+    log(
+      "       Check the adapter name with: netsh interface ipv4 show interfaces",
+    )
+    return
+  }
+  if state.host is None {
+    log(
+      "FATAL: current address " +
+      state.ip +
+      " is outside subnet " +
+      cfg.prefix +
+      ".0/24",
+    )
+    return
+  }
+
+  // Warn when the configured mask/gateway differ from what the adapter uses
+  // today: applying the wrong values would silently break connectivity.
+  if state.mask != "" && state.mask != cfg.mask {
+    log(
+      "warn: adapter mask is " +
+      state.mask +
+      " but " +
+      cfg.mask +
+      " will be applied (use --mask to match)",
+    )
+  }
+  if state.gateway != "" && state.gateway != cfg.gateway {
+    log(
+      "warn: adapter gateway is " +
+      state.gateway +
+      " but " +
+      cfg.gateway +
+      " will be applied (use --gateway to match)",
+    )
+  }
+
+  log(
+    "start: adapter=" +
+    cfg.iface +
+    " current=" +
+    state.ip +
+    " range=" +
+    cfg.range_text() +
+    " interval=" +
+    (cfg.interval() / 1000).to_string() +
+    "s block=" +
+    (if cfg.blocking_enabled() { "on" } else { "off" }) +
+    " mode=" +
+    (if cfg.full_scan { "full-scan" } else { "random-pick" }) +
+    (if cfg.v6_enabled { " v6=" + cfg.v6_range_text() } else { "" }) +
+    (if cfg.dry_run { " [dry-run]" } else { "" }),
+  )
+
+  // `cycles` bounds the loop, not `changed`: a pool that stays exhausted or an
+  // adapter that keeps rejecting the write would otherwise spin forever when
+  // `--times` is set, because neither outcome advances a success counter.
+  let mut cycles = 0
+  let mut changed = 0
+  let mut previous_v6 : String? = None
+  let mut next_block_at : Int64? = None
+  if cfg.blocking_enabled() {
+    next_block_at = Some(
+      @async.now() + sample_ms(cfg.block_interval).to_int64(),
+    )
+  }
+  while cfg.max_changes == 0 || cycles < cfg.max_changes {
+    cycles = cycles + 1
+    // Random blocking: pause the loop for a sampled duration, then schedule
+    // the next pause after another sampled interval. Dry-run only logs it.
+    if next_block_at is Some(at) {
+      if @async.now() >= at {
+        let pause = sample_ms(cfg.block_duration)
+        if cfg.dry_run {
+          log("block: would pause " + (pause / 1000).to_string() + "s")
+        } else {
+          log("block: pausing " + (pause / 1000).to_string() + "s")
+          // `0` is a valid zero-length block: log the event and reschedule,
+          // but skip the sleep so the loop stays responsive.
+          if pause > 0 {
+            @async.sleep(pause)
+          }
+        }
+        next_block_at = Some(
+          @async.now() + sample_ms(cfg.block_interval).to_int64(),
+        )
+      }
+    }
+    match rotate_once(cfg) {
+      Changed(ip) => {
+        changed = changed + 1
+        status_slot.last_event = "IPv4 -> " +
+          ip +
+          " (#" +
+          changed.to_string() +
+          ")"
+        log("changed -> " + ip + " (change #" + changed.to_string() + ")")
+      }
+      NoFreeAddress =>
+        log("no usable free address in pool; keeping current address")
+      ApplyFailed(ip, err) =>
+        log("FAILED to set " + ip + ": " + err + " (keeping current address)")
+    }
+    if cfg.v6_enabled {
+      match rotate_v6_once(cfg, previous_v6) {
+        Changed(ip) => {
+          previous_v6 = Some(ip)
+          changed = changed + 1
+          status_slot.last_event = "IPv6 -> " +
+            ip +
+            " (#" +
+            changed.to_string() +
+            ")"
+          log("v6 changed -> " + ip + " (change #" + changed.to_string() + ")")
+        }
+        NoFreeAddress =>
+          log("v6: no usable address; keeping the current IPv6 configuration")
+        ApplyFailed(ip, err) => log("v6 FAILED to set " + ip + ": " + err)
+      }
+    }
+    if cfg.max_changes != 0 && cycles >= cfg.max_changes {
+      break
+    }
+    // Sleep until the next rotation; cancel-aware so Ctrl-C stays responsive.
+    @async.sleep(cfg.interval())
+  }
+  log(
+    "done: " +
+    changed.to_string() +
+    " change(s) in " +
+    cycles.to_string() +
+    " cycle(s)",
+  )
+}
+
+// ----- CLI -----
+
+///|
+/// Command line front end.
+
+///|
+fn usage() -> String {
+  let lines : Array[String] = [
+    "ipflip - rotate the local IPv4 address to a free address every N minutes", "",
+    "Usage: moonx ipflip.mbtx [options]", "", "Options:", "  --iface <name>     adapter name passed to netsh        (default 以太网)",
+    "  --prefix <a.b.c>   first three octets of the pool      (default 192.168.1)",
+    "  --range <spec>     optional target range, e.g. 100-244 or all", "                     (default: whole subnet 1-254)",
+    "  --start <n>        lowest host octet (implies an explicit range)", "  --end <n>          highest host octet (implies an explicit range)",
+    "  --mask <m>         subnet mask                         (default 255.255.255.0)",
+    "  --gateway <ip>     default gateway                     (default 192.168.1.1)",
+    "  --dns <a,b>        force static DNS servers (default: leave DNS untouched)",
+    "  --interval <min>   minutes between changes             (default 2)", "  --sweep-timeout <ms> per-host ICMP timeout of the sweep (default 200)",
+    "  --max-probes <n>   random probes before full-scan fallback (default 10)",
+    "  --block-duration <s|s-s>  pause length in seconds (default 5, 0 = no pause)",
+    "  --block-interval <m|m-m>  minutes between pauses (default 10)", "  --no-block         disable random blocking",
+    "  --v6               rotate IPv6 in parallel with IPv4", "  --v6-prefix <p|auto> /64 prefix; auto detects the current global prefix",
+    "  --v6-range <a-b>   IID pool, decimal or 0x/:: (default 100-244)", "  --v6-gateway <ip>  IPv6 gateway excluded from the pool",
+    "  --v6-dns <a,b>     static IPv6 DNS servers", "  --monitor          htop-style outbound TCP monitor (arrows select, k/F9 kill)",
+    "  --monitor-once     print one outbound snapshot and exit", "  --monitor-refresh <ms|s>  monitor refresh interval          (default 1s)",
+    "  --monitor-scope <external|all>  peer filter                 (default external)",
+    "  --with-rotate      rotate IPs while monitoring (implies --v6 dual-stack)",
+    "  --no-v6            disable IPv6 even with --with-rotate", "  --no-clip-alert    disable clipboard-read + outbound detection",
+    "  --clip-window <ms|s> clipboard-read lookback window          (default 15s)",
+    "  --tx-alert <kb|mb|bps> red TX threshold; 0 disables          (default 1mb)",
+    "  --block-remote <ep> block outbound TCP to a peer, e.g. [240e:930:c300:100::98]:443",
+    "  --unblock-remote <ep>  remove a previous block; --list-blocks shows all rules",
+    "  --block-inbound <pid|name|path>  block inbound for one process or program",
+    "  --unblock-inbound <name|path>   remove an inbound program block", "  --block-keep       keep existing connections when installing a block",
+    "  --times <n>        number of changes, 0 = forever      (default 0)", "  --once             perform exactly one change",
+    "  --dry-run          scan and report, never touch the adapter", "  --full-scan        classify the whole subnet before picking (slower)",
+    "  --scan             draw random addresses until one is free, print it and exit",
+    "  --scan-all         list the full pool occupancy and exit", "  -h, --help         show this help",
+    "", "Equivalent spellings:", "  --option=value     any valued option may use `=` instead of a space",
+    "  --range 100..244   separators - .. ~ : are all accepted; one host is fine too",
+    "  --range all        also any / * / /24 / an open end such as 100-", "  --block-duration 3s-8s, --block-interval 8m-12m, --interval 2m / 120s",
+    "  --start/--end also accept full IPv4 addresses in the configured prefix", "",
+    "  --block-remote repeats or takes a comma-separated list; IPv6 peers need []:port",
+    "  block example: --block-remote \"[240e:930:c300:100::98]:443\"", "  --block-inbound accepts a PID, a process name, or an executable path; '?' in",
+    "  the monitor is a placeholder for an unresolved PID, not a real process name.",
+    "  a PID without a readable path falls back to its current listening ports;",
+    "  port rules are shared by every process using that port.", "", "Must run from an elevated shell (Run as administrator) to change the address",
+    "or to install/remove firewall blocks.",
+  ]
+  lines.join("\n")
+}
+
+///|
+/// Parse an integer argument, returning `None` when it is not numeric.
+fn to_int(s : String) -> Int32? {
+  let v = @string.parse_int(s) catch { _ => return None }
+  Some(v)
+}
+
+///|
+/// Parse an IPv6 interface identifier: decimal, `0x100`, or `::100`.
+fn parse_iid(s : String) -> Int32? {
+  let t = s.trim().to_owned()
+  if t.has_prefix("0x") || t.has_prefix("::") {
+    parse_hex32(t[2:].to_owned())
+  } else {
+    to_int(t)
+  }
+}
+
+///|
+/// Split an IPv6 IID range on `-`, `..`, or `~`.
+fn split_iid_range(s : String) -> Array[String] {
+  for sep in ["..", "~", "-"] {
+    if s.contains(sep) {
+      return s.split(sep).map(fn(x) { x.trim().to_owned() }).collect()
+    }
+  }
+  [s.trim().to_owned()]
+}
+
+///|
+/// Parse a number with an optional unit suffix. Units are `ms`, `s`/`sec`,
+/// and `m`/`min` (plus long forms). With no suffix `default_scale` is used,
+/// so the same helper serves seconds-based, minutes-based, and ms-based flags.
+fn parse_scaled(s : String, default_scale : Int32) -> Int32? {
+  let t = s.trim().to_owned()
+  let pairs : Array[(String, Int32)] = [
+    ("milliseconds", 1),
+    ("millisecond", 1),
+    ("ms", 1),
+    ("seconds", 1000),
+    ("second", 1000),
+    ("secs", 1000),
+    ("sec", 1000),
+    ("s", 1000),
+    ("minutes", 60_000),
+    ("minute", 60_000),
+    ("mins", 60_000),
+    ("min", 60_000),
+    ("hours", 3_600_000),
+    ("hour", 3_600_000),
+    ("hrs", 3_600_000),
+    ("hr", 3_600_000),
+    ("h", 3_600_000),
+    ("m", 60_000),
+  ]
+  for (suffix, scale) in pairs {
+    if t.has_suffix(suffix) {
+      let head = t[:t.length() - suffix.length()].trim().to_owned()
+      match to_int(head) {
+        Some(n) => return Some(n * scale)
+        None => return None
+      }
+    }
+  }
+  match to_int(t) {
+    Some(n) => Some(n * default_scale)
+    None => None
+  }
+}
+
+///|
+/// Split an inclusive range on any of `-`, `..`, `~`, or `:`.
+fn split_range(v : String) -> Array[String] {
+  let seps : Array[String] = ["..", "~", ":", "-"]
+  for sep in seps {
+    if v.contains(sep) {
+      return v.split(sep).map(fn(x) { x.trim().to_owned() }).collect()
+    }
+  }
+  [v.trim().to_owned()]
+}
+
+///|
+/// Parse a numeric inclusive range like `5`, `3-8`, `3s-8s`, or `8m..12m`.
+fn parse_num_range(v : String, scale : Int32) -> (Int32, Int32)? {
+  let parts = split_range(v)
+  if parts.length() == 1 {
+    match parse_scaled(parts[0], scale) {
+      Some(n) => Some((n, n))
+      None => None
+    }
+  } else if parts.length() == 2 {
+    match parse_scaled(parts[0], scale) {
+      Some(a) =>
+        match parse_scaled(parts[1], scale) {
+          Some(b) => Some((a, b))
+          None => None
+        }
+      None => None
+    }
+  } else {
+    None
+  }
+}
+
+///|
+/// Split `--key=value` into its two halves. Values containing `=` are kept
+/// intact. Options without `=` return `None` as the inline value.
+fn split_option(raw : String) -> (String, String?) {
+  if raw.has_prefix("--") && raw.contains("=") {
+    let kv : Array[StringView] = raw.split("=").collect()
+    let tail : Array[String] = []
+    for j = 1; j < kv.length(); j = j + 1 {
+      tail.push(kv[j].to_owned())
+    }
+    (kv[0].to_owned(), Some(tail.join("=")))
+  } else {
+    (raw, None)
+  }
+}
+
+///|
+/// Parse a byte-rate threshold like `1mb`, `500kb`, `1048576` or `0`.
+/// Plain numbers are bytes per second.
+fn parse_rate(s : String) -> Int64? {
+  let t = s.trim().to_owned()
+  let pairs : Array[(String, Int64)] = [
+    ("KB", 1024L),
+    ("Kb", 1024L),
+    ("kb", 1024L),
+    ("K", 1024L),
+    ("k", 1024L),
+    ("MB", 1_048_576L),
+    ("Mb", 1_048_576L),
+    ("mb", 1_048_576L),
+    ("M", 1_048_576L),
+    ("m", 1_048_576L),
+    ("GB", 1_073_741_824L),
+    ("Gb", 1_073_741_824L),
+    ("gb", 1_073_741_824L),
+    ("G", 1_073_741_824L),
+    ("g", 1_073_741_824L),
+  ]
+  for (suffix, scale) in pairs {
+    if t.has_suffix(suffix) {
+      let head = t[:t.length() - suffix.length()].trim().to_owned()
+      let n = @string.parse_int64(head) catch { _ => return None }
+      if n < 0L {
+        return None
+      }
+      return Some(n * scale)
+    }
+  }
+  let n = @string.parse_int64(t) catch { _ => return None }
+  if n < 0L {
+    None
+  } else {
+    Some(n)
+  }
+}
+
+///|
+/// Parse one endpoint of `--range`: either a host octet or a full IPv4 address.
+fn parse_endpoint(cfg : Config, s : String) -> Int32? {
+  if s.contains(".") {
+    cfg.host_of(s)
+  } else {
+    to_int(s)
+  }
+}
+
+///|
+/// Apply an optional `--range` value. `all` clears the range back to the whole
+/// subnet; otherwise the spec is `<start>-<end>` with host numbers or full IPs.
+fn apply_range(cfg : Config, v : String) -> Result[Unit, String] {
+  let spec = v.trim().to_owned()
+  if spec.equal_ignore_ascii_case("all") ||
+    spec.equal_ignore_ascii_case("any") ||
+    spec.equal_ignore_ascii_case("full") ||
+    spec.equal_ignore_ascii_case("whole") ||
+    spec == "*" ||
+    spec.has_suffix("/24") {
+    cfg.set_range(None)
+    return Ok(())
+  }
+  let parts = split_range(v)
+  if parts.length() == 1 {
+    match parse_endpoint(cfg, parts[0]) {
+      Some(host) => {
+        cfg.set_range(Some({ start_host: host, end_host: host, }))
+        Ok(())
+      }
+      None => Err("--range endpoint is not a valid address: " + v)
+    }
+  } else if parts.length() != 2 {
+    Err("--range expects <start>-<end> or all, got " + v)
+  } else {
+    // Open-ended forms: `100-` means 100..254, `-244` means 1..244.
+    let a = if parts[0] == "" { Some(1) } else { parse_endpoint(cfg, parts[0]) }
+    let b = if parts[1] == "" {
+      Some(254)
+    } else {
+      parse_endpoint(cfg, parts[1])
+    }
+    match a {
+      Some(start) =>
+        match b {
+          Some(end) => {
+            cfg.set_range(Some({ start_host: start, end_host: end, }))
+            Ok(())
+          }
+          None => Err("--range endpoint is not a valid address: " + v)
+        }
+      None => Err("--range endpoint is not a valid address: " + v)
+    }
+  }
+}
+
+///|
+/// Build a `Config` from the process arguments.
+///
+/// The second element of the result is the mode: `0` rotation loop, `1` a
+/// single random pick, `2` a full occupancy dump, `3` interactive monitor,
+/// `4` one-shot monitor snapshot, `5` firewall actions only.
+fn parse_args(args : Array[String]) -> Result[(Config, Int32), String] {
+  let cfg = Config::default()
+  let mut i = 0
+  let mut mode = 0
+  // Deferred until parsing finishes so full-IP endpoints see the final prefix.
+  let mut range_spec : String? = None
+  // `--with-rotate` implies IPv6 unless `--no-v6` appears anywhere.
+  let mut v6_off = false
+  // Any firewall-only action runs its own mode unless a monitor/scan mode was
+  // selected; blocks are applied before that mode starts.
+  let mut block_requested = false
+  while i < args.length() {
+    // Accept both `--flag value` and `--flag=value`.
+    let (a, inline) = split_option(args[i])
+    let mut inline_used = inline is Some(_)
+    // Every valued option takes either the inline value or the next argument.
+    let mut need = true
+    let mut cur = ""
+    match a {
+      "--iface" => cur = "iface"
+      "--prefix" => cur = "prefix"
+      "--range" => cur = "range"
+      "--start" => cur = "start"
+      "--end" => cur = "end"
+      "--mask" => cur = "mask"
+      "--gateway" => cur = "gateway"
+      "--dns" => cur = "dns"
+      "--interval" => cur = "interval"
+      "--sweep-timeout" => cur = "sweep-timeout"
+      "--max-probes" => cur = "max-probes"
+      "--block-duration" => cur = "block-duration"
+      "--block-interval" => cur = "block-interval"
+      "--no-block" => {
+        cfg.block_duration = None
+        cfg.block_interval = None
+        need = false
+      }
+      "--v6" => {
+        cfg.v6_enabled = true
+        need = false
+      }
+      "--no-v6" => {
+        v6_off = true
+        need = false
+      }
+      "--no-clip-alert" => {
+        cfg.monitor_clip_alert = false
+        need = false
+      }
+      "--clip-window" => cur = "clip-window"
+      "--tx-alert" => cur = "tx-alert"
+      "--block-remote" => cur = "block-remote"
+      "--unblock-remote" => cur = "unblock-remote"
+      "--block-inbound" => cur = "block-inbound"
+      "--unblock-inbound" => cur = "unblock-inbound"
+      "--block-keep" => {
+        cfg.block_keep_existing = true
+        need = false
+      }
+      "--list-blocks" => {
+        cfg.list_blocks = true
+        need = false
+        block_requested = true
+      }
+      "--v6-prefix" => cur = "v6-prefix"
+      "--v6-range" => cur = "v6-range"
+      "--v6-start" => cur = "v6-start"
+      "--v6-end" => cur = "v6-end"
+      "--v6-gateway" => cur = "v6-gateway"
+      "--v6-dns" => cur = "v6-dns"
+      "--monitor" => {
+        mode = 3
+        need = false
+      }
+      "--monitor-once" => {
+        mode = 4
+        need = false
+      }
+      "--monitor-refresh" => cur = "monitor-refresh"
+      "--monitor-scope" => cur = "monitor-scope"
+      "--with-rotate" => {
+        cfg.monitor_with_rotate = true
+        need = false
+      }
+      "--times" => cur = "times"
+      "--once" => {
+        cfg.max_changes = 1
+        need = false
+      }
+      "--dry-run" => {
+        cfg.dry_run = true
+        need = false
+      }
+      "--full-scan" => {
+        cfg.full_scan = true
+        need = false
+      }
+      "--scan" => {
+        // `--scan=all` / `--scan all` is a natural alias for `--scan-all`.
+        match inline {
+          Some(x) if x.equal_ignore_ascii_case("all") => {
+            mode = 2
+            inline_used = false
+          }
+          Some(x) => return Err("--scan takes no value, got " + x)
+          None => {
+            mode = 1
+            if i + 1 < args.length() &&
+              args[i + 1].equal_ignore_ascii_case("all") {
+              mode = 2
+              i = i + 1
+            }
+          }
+        }
+        need = false
+      }
+      "--scan-all" => {
+        mode = 2
+        need = false
+      }
+      "-h" | "--help" => return Err("help")
+      _ => return Err("unknown option: " + a)
+    }
+    if !need && inline_used {
+      return Err(a + " does not take a value")
+    }
+    if need {
+      let v = match inline {
+        Some(x) => x
+        None => {
+          i = i + 1
+          if i >= args.length() {
+            return Err("missing value for " + a)
+          }
+          args[i]
+        }
+      }
+      match cur {
+        "iface" => cfg.iface = v
+        "prefix" => cfg.prefix = v
+        "mask" => cfg.mask = v
+        "gateway" => cfg.gateway = v
+        "dns" =>
+          cfg.dns = v.split(",").map(fn(x) { x.trim().to_owned() }).collect()
+        "v6-prefix" => cfg.v6_prefix = v.trim().to_owned()
+        "v6-range" => {
+          let parts = split_iid_range(v)
+          if parts.length() == 1 {
+            match parse_iid(parts[0]) {
+              Some(i) => cfg.set_v6_range(i, i)
+              None => return Err("--v6-range expects an IID, got " + v)
+            }
+          } else if parts.length() == 2 {
+            match parse_iid(parts[0]) {
+              Some(a) =>
+                match parse_iid(parts[1]) {
+                  Some(b) => cfg.set_v6_range(a, b)
+                  None => return Err("--v6-range endpoint is invalid: " + v)
+                }
+              None => return Err("--v6-range endpoint is invalid: " + v)
+            }
+          } else {
+            return Err("--v6-range expects <start>-<end>, got " + v)
+          }
+        }
+        "v6-start" =>
+          match parse_iid(v) {
+            Some(i) => cfg.v6_start_iid = i
+            None => return Err("--v6-start expects an IID, got " + v)
+          }
+        "v6-end" =>
+          match parse_iid(v) {
+            Some(i) => cfg.v6_end_iid = i
+            None => return Err("--v6-end expects an IID, got " + v)
+          }
+        "v6-gateway" => cfg.v6_gateway = v.trim().to_owned()
+        "v6-dns" =>
+          cfg.v6_dns = v.split(",").map(fn(x) { x.trim().to_owned() }).collect()
+        "monitor-refresh" =>
+          match parse_scaled(v, 1) {
+            Some(n) if n >= 100 && n <= 60_000 => cfg.monitor_refresh_ms = n
+            Some(_) =>
+              return Err("--monitor-refresh must be between 100 ms and 60 s")
+            None => return Err("--monitor-refresh expects a duration, got " + v)
+          }
+        "clip-window" =>
+          match parse_scaled(v, 1) {
+            Some(n) if n >= 100 && n <= 3_600_000 =>
+              cfg.monitor_clip_window_ms = n
+            Some(_) =>
+              return Err("--clip-window must be between 100 ms and 1 h")
+            None => return Err("--clip-window expects a duration, got " + v)
+          }
+        "tx-alert" =>
+          match parse_rate(v) {
+            Some(n) => cfg.monitor_tx_alert_bps = n
+            None => return Err("--tx-alert expects a rate, got " + v)
+          }
+        "block-remote" | "unblock-remote" => {
+          block_requested = true
+          for spec in v.split(",") {
+            let s = spec.trim().to_owned()
+            if s == "" {
+              continue
+            }
+            match parse_remote_endpoint(s) {
+              Ok(ep) =>
+                if cur == "block-remote" {
+                  cfg.blocked_endpoints.push(ep)
+                } else {
+                  cfg.unblock_endpoints.push(ep)
+                }
+              Err(msg) => return Err("--" + cur + ": " + msg + ": " + s)
+            }
+          }
+        }
+        "block-inbound" | "unblock-inbound" => {
+          block_requested = true
+          for spec in v.split(",") {
+            let s = spec.trim().to_owned()
+            if s == "" {
+              continue
+            }
+            if cur == "block-inbound" {
+              cfg.block_inbound.push(s)
+            } else {
+              cfg.unblock_inbound.push(s)
+            }
+          }
+        }
+        "monitor-scope" => {
+          let s = v.trim().to_owned()
+          if s.equal_ignore_ascii_case("external") ||
+            s.equal_ignore_ascii_case("wan") {
+            cfg.monitor_external_only = true
+          } else if s.equal_ignore_ascii_case("all") ||
+            s.equal_ignore_ascii_case("lan") {
+            cfg.monitor_external_only = false
+          } else {
+            return Err("--monitor-scope expects external or all, got " + v)
+          }
+        }
+        "range" => range_spec = Some(v)
+        "start" =>
+          match parse_endpoint(cfg, v) {
+            Some(n) => cfg.set_start(n)
+            None => return Err("--start expects a host or IP, got " + v)
+          }
+        "end" =>
+          match parse_endpoint(cfg, v) {
+            Some(n) => cfg.set_end(n)
+            None => return Err("--end expects a host or IP, got " + v)
+          }
+        "times" =>
+          match to_int(v) {
+            Some(n) => cfg.max_changes = n
+            None => return Err("--times expects a number, got " + v)
+          }
+        "interval" =>
+          // Default unit is minutes; `120s` or `120sec` are accepted as well.
+          match parse_scaled(v, 60_000) {
+            Some(n) if n >= 60_000 => cfg.interval_ms = Some(n)
+            Some(_) => return Err("--interval must be at least 1 minute")
+            None => return Err("--interval expects a duration, got " + v)
+          }
+        "sweep-timeout" =>
+          // Default unit is milliseconds; `0.2s` is not accepted, `200ms` is.
+          match parse_scaled(v, 1) {
+            Some(n) if n >= 20 && n <= 5000 => cfg.sweep_timeout_ms = n
+            Some(_) =>
+              return Err("--sweep-timeout must be between 20 and 5000 ms")
+            None => return Err("--sweep-timeout expects a duration, got " + v)
+          }
+        "max-probes" =>
+          match to_int(v) {
+            Some(n) if n >= 1 && n <= 100 => cfg.max_probes = n
+            Some(_) => return Err("--max-probes must be between 1 and 100")
+            None => return Err("--max-probes expects a number, got " + v)
+          }
+        "block-duration" =>
+          match parse_num_range(v, 1000) {
+            Some((a, 0)) if a == 0 => cfg.block_duration = None
+            Some((a, b)) if a >= 0 && b >= a =>
+              cfg.block_duration = Some({ min_ms: a, max_ms: b, })
+            Some(_) =>
+              return Err(
+                "--block-duration needs non-negative durations, min <= max",
+              )
+            None =>
+              return Err(
+                "--block-duration expects <s> or <min>-<max>, got " + v,
+              )
+          }
+        "block-interval" =>
+          match parse_num_range(v, 60_000) {
+            Some((a, b)) if a >= 0 && b >= a =>
+              cfg.block_interval = Some({ min_ms: a, max_ms: b, })
+            Some(_) =>
+              return Err(
+                "--block-interval needs non-negative durations, min <= max",
+              )
+            None =>
+              return Err(
+                "--block-interval expects <m> or <min>-<max>, got " + v,
+              )
+          }
+        _ => return Err("unhandled option " + a)
+      }
+    }
+    i = i + 1
+  }
+  if range_spec is Some(spec) {
+    match apply_range(cfg, spec) {
+      Ok(_) => ()
+      Err(msg) => return Err(msg)
+    }
+  }
+  match cfg.target_range {
+    Some(r) =>
+      if r.start_host < 1 || r.end_host > 254 || r.start_host > r.end_host {
+        return Err(
+          "invalid host range: " +
+          r.start_host.to_string() +
+          "-" +
+          r.end_host.to_string(),
+        )
+      }
+    None => ()
+  }
+  // Applied last so `--no-v6` wins regardless of argument order, and so an
+  // explicit `--v6` outside monitor mode is still honoured.
+  if v6_off {
+    cfg.v6_enabled = false
+  } else if cfg.monitor_with_rotate {
+    cfg.v6_enabled = true
+  }
+  if cfg.v6_enabled {
+    if cfg.v6_start_iid < 1 ||
+      cfg.v6_end_iid > 0x7FFFFFFF ||
+      cfg.v6_start_iid > cfg.v6_end_iid {
+      return Err(
+        "invalid --v6-range: " +
+        cfg.v6_start_iid.to_string() +
+        "-" +
+        cfg.v6_end_iid.to_string(),
+      )
+    }
+  }
+  // A firewall-only invocation must not silently start the rotation loop.
+  // Monitor/scan modes still apply the rules first and then run as requested.
+  if block_requested && mode == 0 {
+    mode = 5
+  }
+  Ok((cfg, mode))
+}
+
+///|
+/// Draw random addresses until one turns out to be free, then print it.
+///
+/// This is the fast path: no full-subnet classification, just one probe per
+/// candidate and an early exit as soon as an address answers nothing.
+async fn print_pick(cfg : Config) -> Unit {
+  let state = read_adapter(cfg.iface, cfg.prefix)
+  let pick = cfg.pick_free(state.host, max_probes=cfg.max_probes)
+  println("adapter : " + cfg.iface)
+  println("current : " + (if state.ip == "" { "(none)" } else { state.ip }))
+  println("range   : " + cfg.range_text())
+  if pick.exhausted {
+    // Ten random probes failed: switch to the full scan rather than reporting
+    // a false "no free address" or continuing to guess.
+    println(
+      "random  : no free address in " +
+      pick.attempts.to_string() +
+      " probes (" +
+      pick.elapsed_ms.to_string() +
+      " ms), falling back to full scan",
+    )
+    let scan = cfg.scan(state.host)
+    println(
+      "sweep   : " +
+      scan.via +
+      ", " +
+      scan.elapsed_ms.to_string() +
+      " ms, " +
+      scan.free.length().to_string() +
+      " free / " +
+      cfg.occupied_in_pool(scan).to_string() +
+      " occupied in pool",
+    )
+    if scan.free.length() == 0 {
+      println("free    : (none)")
+    } else {
+      // Pick deterministically from the confirmed free list so the result is
+      // still a usable single address.
+      println("free    : " + cfg.addr(scan.free[0]))
+    }
+    return
+  }
+  println(
+    "tried   : " +
+    pick.attempts.to_string() +
+    " candidate(s) in " +
+    pick.elapsed_ms.to_string() +
+    " ms",
+  )
+  println("free    : " + pick.ip)
+}
+
+///|
+/// Print the full occupancy of the pool and exit.
+async fn print_scan(cfg : Config) -> Unit {
+  let state = read_adapter(cfg.iface, cfg.prefix)
+  let scan = cfg.scan(state.host)
+  println("adapter : " + cfg.iface)
+  println("current : " + (if state.ip == "" { "(none)" } else { state.ip }))
+  println("range   : " + cfg.range_text())
+  println(
+    "sweep   : " +
+    cfg.prefix +
+    ".0/24, " +
+    scan.via +
+    ", " +
+    scan.elapsed_ms.to_string() +
+    " ms",
+  )
+  println("occupied: " + cfg.occupied_in_pool(scan).to_string() + " in pool")
+  println("free    : " + scan.free.length().to_string())
+  println("")
+  println("live addresses in the subnet:")
+  let hosts : Array[Int32] = []
+  for h in scan.occupied {
+    hosts.push(h)
+  }
+  hosts.sort()
+  for h in hosts {
+    let why = match scan.reasons.get(h) {
+      Some(r) => r
+      None => "unknown"
+    }
+    let in_pool = cfg.in_range(h)
+    println(
+      "  " +
+      cfg.addr(h) +
+      "  (" +
+      why +
+      ")" +
+      (if in_pool { "  [pool]" } else { "" }),
+    )
+  }
+  println("")
+  println("free addresses:")
+  if scan.free.length() == 0 {
+    println("  (none)")
+  } else {
+    println("  " + scan.free.map(fn(h) { cfg.addr(h) }).join("\n  "))
+  }
+}
+
+///|
+async fn main {
+  let argv = @env.args()
+  let args : Array[String] = []
+  for i = 1; i < argv.length(); i = i + 1 {
+    args.push(argv[i])
+  }
+  match parse_args(args) {
+    Err("help") => println(usage())
+    Err(msg) => {
+      println("error: " + msg)
+      println("")
+      println(usage())
+    }
+    Ok((cfg, mode)) => {
+      // Firewall rules are applied before any other mode: monitoring a block
+      // should show the live state, and a block-only run needs no rotation.
+      apply_blocks(cfg)
+      if mode == 1 {
+        print_pick(cfg)
+      } else if mode == 2 {
+        print_scan(cfg)
+      } else if mode == 3 {
+        run_monitor(
+          cfg.monitor_refresh_ms,
+          cfg.monitor_external_only,
+          if cfg.monitor_with_rotate {
+            Some(cfg)
+          } else {
+            None
+          },
+          cfg.iface,
+          cfg.monitor_clip_alert,
+          cfg.monitor_clip_window_ms,
+          cfg.monitor_tx_alert_bps,
+          cfg.blocked_endpoints,
+        )
+      } else if mode == 4 {
+        run_monitor_once(
+          cfg.monitor_external_only,
+          cfg.monitor_clip_alert,
+          cfg.monitor_clip_window_ms,
+          cfg.monitor_tx_alert_bps,
+          cfg.blocked_endpoints,
+        )
+      } else if mode != 5 {
+        run_loop(cfg)
+      }
+    }
+  }
+}

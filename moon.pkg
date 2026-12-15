@@ -1,0 +1,8 @@
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/semaphore",
+  "moonbitlang/core/random",
+  "moonbitlang/core/string",
+}

@@ -1,0 +1,301 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "riantr/IPTapDance"
+
+// Values
+pub async fn add_block(RemoteEndpoint) -> Result[String, String]
+
+pub async fn add_inbound_block(String) -> Result[String, String]
+
+pub async fn add_inbound_target(InboundTarget) -> Result[String, String]
+
+pub async fn add_v6_address(Config, String) -> (Bool, String)
+
+pub fn aggregate(Array[Conn], Bool) -> Array[ProcRow]
+
+pub async fn apply_address(Config, String) -> (Bool, String)
+
+pub async fn apply_blocks(Config) -> Unit
+
+pub async fn apply_dns(Config) -> (Bool, String)
+
+pub async fn apply_v6_dns(Config) -> (Bool, String)
+
+pub fn ascii_decode(Bytes) -> String
+
+pub fn blocked_pids(Array[Conn], Array[RemoteEndpoint]) -> Array[Int32]
+
+pub fn canonical_ipv6(String) -> String
+
+pub async fn collect_conns(Bool) -> Array[Conn]
+
+pub let default_interval_ms : Int32
+
+pub async fn delete_v6_address(Config, String) -> (Bool, String)
+
+pub async fn deprecate_v6_address(Config, String) -> (Bool, String)
+
+pub fn endpoint_matches(RemoteEndpoint, String, Int32) -> Bool
+
+pub fn hex4(Int32) -> String
+
+pub fn ipv6_text(Array[Int32]) -> String
+
+pub async fn is_admin() -> Bool
+
+pub fn is_link_local_v6(String) -> Bool
+
+pub async fn kill_matching(Array[RemoteEndpoint]) -> Array[String]
+
+pub async fn list_blocks() -> Array[String]
+
+pub async fn log(String) -> Unit
+
+pub let log_ctrl : LogCtrl
+
+pub let max_random_attempts : Int32
+
+pub fn parse_hex32(String) -> Int32?
+
+pub fn parse_ipv6(String) -> Array[Int32]?
+
+pub fn parse_remote_endpoint(String) -> Result[RemoteEndpoint, String]
+
+pub fn parse_v6_prefix(String) -> Array[Int32]?
+
+pub fn prefix_to_mask(Int32) -> String
+
+pub async fn probe_alive(String, timeout? : Int32) -> Bool
+
+pub async fn probe_alive_v6(String, timeout? : Int32) -> Bool
+
+pub fn program_rule_name(String) -> String
+
+pub async fn ps(String) -> String
+
+pub fn ps_quote(String) -> String
+
+pub async fn read_adapter(String, String) -> AdapterState
+
+pub async fn read_clipboard_readers(Int32) -> Array[Int32]
+
+pub async fn read_iface_stats() -> Array[IfaceStat]
+
+pub async fn read_v6_addresses(String) -> Array[V6AddrInfo]
+
+pub async fn read_v6_neighbors(String) -> Array[String]
+
+pub async fn remove_block(RemoteEndpoint) -> Result[String, String]
+
+pub async fn remove_inbound_block(String) -> Result[String, String]
+
+pub async fn remove_inbound_target(InboundTarget) -> Result[String, String]
+
+pub async fn rotate_once(Config) -> Outcome
+
+pub async fn rotate_v6_once(Config, String?) -> Outcome
+
+pub fn rule_name(RemoteEndpoint) -> String
+
+pub async fn run_capture(String, Array[String]) -> CmdOutput
+
+pub async fn run_loop(Config) -> Unit
+
+pub async fn run_monitor(Int32, Bool, Config?, String, Bool, Int32, Int64, Array[RemoteEndpoint]) -> Unit
+
+pub async fn run_monitor_once(Bool, Bool, Int32, Int64, Array[RemoteEndpoint]) -> Unit
+
+pub fn same_ip(String, String) -> Bool
+
+pub async fn set_v6_dad_transmits(String, Int32) -> Bool
+
+pub fn split_lines(String) -> Array[String]
+
+pub let status_slot : StatusSlot
+
+pub async fn subnet_sweep(String, Int32, Int32, Int32) -> Array[String]
+
+pub fn tokenize(String) -> Array[String]
+
+pub async fn v6_dad_state(String, String, Int32) -> String
+
+pub async fn v6_dad_transmits(String) -> Int32
+
+pub fn v6_prefix_of(String) -> String?
+
+pub async fn wait_v6_dad(String, String, Int32) -> Bool
+
+// Errors
+
+// Types and methods
+pub(all) struct AdapterState {
+  ip : String
+  host : Int32?
+  mask : String
+  gateway : String
+}
+
+pub(all) struct CmdOutput {
+  exit_code : Int32
+  stdout : String
+  stderr : String
+}
+
+pub(all) struct Config {
+  mut iface : String
+  mut prefix : String
+  mut target_range : IpRange?
+  mut mask : String
+  mut gateway : String
+  mut dns : Array[String]
+  mut interval_ms : Int32?
+  mut block_duration : DurationRange?
+  mut block_interval : DurationRange?
+  mut sweep_timeout_ms : Int32
+  mut max_probes : Int32
+  mut max_changes : Int32
+  mut dry_run : Bool
+  mut full_scan : Bool
+  mut v6_enabled : Bool
+  mut v6_prefix : String
+  mut v6_start_iid : Int32
+  mut v6_end_iid : Int32
+  mut v6_gateway : String
+  mut v6_dns : Array[String]
+  mut monitor_refresh_ms : Int32
+  mut monitor_external_only : Bool
+  mut monitor_with_rotate : Bool
+  mut monitor_clip_alert : Bool
+  mut monitor_clip_window_ms : Int32
+  mut monitor_tx_alert_bps : Int64
+  mut blocked_endpoints : Array[RemoteEndpoint]
+  mut unblock_endpoints : Array[RemoteEndpoint]
+  mut block_inbound : Array[String]
+  mut unblock_inbound : Array[String]
+  mut block_keep_existing : Bool
+  mut list_blocks : Bool
+}
+pub fn Config::addr(Self, Int32) -> String
+pub fn Config::blocking_enabled(Self) -> Bool
+pub fn Config::default() -> Self
+pub fn Config::host_of(Self, String) -> Int32?
+pub fn Config::hosts(Self) -> Array[Int32]
+pub fn Config::in_range(Self, Int32) -> Bool
+pub fn Config::interval(Self) -> Int32
+pub fn Config::occupied_in_pool(Self, ScanResult) -> Int32
+pub fn Config::parse_arp(Self, String) -> Map[Int32, String]
+pub async fn Config::pick_free(Self, Int32?, max_probes? : Int32) -> PickResult
+pub async fn Config::pick_free_v6(Self, Array[String]) -> V6PickResult
+pub fn Config::range(Self) -> IpRange
+pub fn Config::range_text(Self) -> String
+pub async fn Config::scan(Self, Int32?, limit? : Int32) -> ScanResult
+pub fn Config::set_end(Self, Int32) -> Unit
+pub fn Config::set_range(Self, IpRange?) -> Unit
+pub fn Config::set_start(Self, Int32) -> Unit
+pub fn Config::set_v6_range(Self, Int32, Int32) -> Unit
+pub fn Config::v6_addr(Self, Int32) -> String
+pub fn Config::v6_hosts(Self) -> Array[Int32]
+pub fn Config::v6_iid_of(Self, String) -> Int32?
+pub fn Config::v6_in_range(Self, Int32) -> Bool
+pub fn Config::v6_range_text(Self) -> String
+
+pub(all) struct Conn {
+  pid : Int32
+  name : String
+  local_addr : String
+  local_port : Int32
+  remote_addr : String
+  remote_port : Int32
+  state : String
+  age_s : Int32
+}
+
+pub(all) struct DurationRange {
+  min_ms : Int32
+  max_ms : Int32
+}
+
+pub(all) struct IfaceStat {
+  name : String
+  sent : Int64
+  recv : Int64
+}
+
+pub(all) struct InboundTarget {
+  path : String
+  tcp_ports : Array[Int32]
+  udp_ports : Array[Int32]
+  label : String
+}
+pub fn InboundTarget::detail(Self) -> String
+
+pub(all) struct IpRange {
+  start_host : Int32
+  end_host : Int32
+}
+
+pub(all) struct LogCtrl {
+  mut quiet : Bool
+}
+
+pub(all) enum Outcome {
+  Changed(String)
+  NoFreeAddress
+  ApplyFailed(String, String)
+}
+
+pub(all) struct PickResult {
+  host : Int32
+  ip : String
+  attempts : Int32
+  elapsed_ms : Int64
+  exhausted : Bool
+}
+
+pub(all) struct ProcRow {
+  mut pid : Int32
+  mut name : String
+  mut conns : Int32
+  mut established : Int32
+  mut ports : Array[Int32]
+  mut remotes : Array[String]
+  mut age_s : Int32
+}
+
+pub(all) struct RemoteEndpoint {
+  addr : String
+  port : Int32
+}
+pub fn RemoteEndpoint::text(Self) -> String
+
+pub(all) struct ScanResult {
+  occupied : Array[Int32]
+  free : Array[Int32]
+  reasons : Map[Int32, String]
+  elapsed_ms : Int64
+  via : String
+}
+
+pub(all) struct StatusSlot {
+  mut last_event : String
+}
+
+pub(all) struct V6AddrInfo {
+  ip : String
+  prefix_origin : String
+  suffix_origin : String
+  state : String
+}
+
+pub(all) struct V6PickResult {
+  iid : Int32
+  ip : String
+  attempts : Int32
+  probes : Int32
+  occupied : Int32
+  elapsed_ms : Int64
+  exhausted : Bool
+}
+
+// Type aliases
+
+// Traits
