@@ -1,0 +1,43 @@
+name: Publish to Mooncakes
+
+# 打 v* tag（如 v0.1.3）时自动：装工具链 -> 构建 wasm 冒烟 -> moon publish 到 mooncakes.io
+# 需要仓库 Secrets：MOONCAKES_TOKEN 与 MOONCAKES_USERNAME（取自本机 ~/.moon/credentials.json）
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MoonBit
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> $GITHUB_PATH
+
+      - name: Install credentials
+        if: ${{ secrets.MOONCAKES_TOKEN != '' }}
+        run: |
+          mkdir -p "$HOME/.moon"
+          printf '{\"token\":\"%s\",\"username\":\"%s\"}\n' \
+            "$MOONCAKES_TOKEN" "$MOONCAKES_USERNAME" > "$HOME/.moon/credentials.json"
+          echo "credentials installed"
+
+      - name: Build wasm (smoke)
+        run: moon build --target wasm
+
+      - name: Publish to mooncakes.io
+        if: ${{ secrets.MOONCAKES_TOKEN != '' }}
+        run: moon publish
+
+      - name: Publish skipped (no MOONCAKES_TOKEN secret)
+        if: ${{ secrets.MOONCAKES_TOKEN == '' }}
+        run: echo "::warning::MOONCAKES_TOKEN secret missing; publish skipped"

@@ -8,3 +8,4 @@ target
 ipflip.log
 moonx-rotate.log
 moonx-monitor*.csv
+moonx-rotate.stop
