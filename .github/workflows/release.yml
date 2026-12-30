@@ -1,5 +1,8 @@
 name: Publish to Mooncakes
 
+# 打 v* tag（如 v0.1.3）时自动：装工具链 -> 构建 wasm 冒烟 -> moon publish 到 mooncakes.io
+# 需要仓库 Secrets：MOONCAKES_TOKEN 与 MOONCAKES_USERNAME（取自本机 ~/.moon/credentials.json）
+
 on:
   push:
     tags: ['v*']
@@ -21,16 +24,24 @@ jobs:
           echo "$HOME/.moon/bin" >> $GITHUB_PATH
 
       - name: Install credentials
-        if: ${{ secrets.MOONCAKES_TOKEN }}
+        env:
+          MOONCAKES_TOKEN: ${{ secrets.MOONCAKES_TOKEN }}
+          MOONCAKES_USERNAME: ${{ secrets.MOONCAKES_USERNAME }}
         run: |
+          if [ -z "$MOONCAKES_TOKEN" ]; then
+            echo "::warning::MOONCAKES_TOKEN secret missing; publish skipped"
+            echo "installed=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           mkdir -p "$HOME/.moon"
           printf '{"token":"%s","username":"%s"}\n' \
             "$MOONCAKES_TOKEN" "$MOONCAKES_USERNAME" > "$HOME/.moon/credentials.json"
+          echo "installed=1" >> "$GITHUB_OUTPUT"
           echo "credentials installed"
 
       - name: Build wasm (smoke)
         run: moon build --target wasm
 
       - name: Publish to mooncakes.io
-        if: ${{ secrets.MOONCAKES_TOKEN }}
+        if: steps.install.outputs.installed == '1'
         run: moon publish
