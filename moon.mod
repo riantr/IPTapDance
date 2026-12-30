@@ -11,11 +11,11 @@
 
 name = "riantr/IPTapDance"
 
-version = "0.1.1"
+version = "0.1.2"
 
 readme = "README.mbt.md"
 
-repository = "https://gitee.com/ren-yongxiang/IPTapDance"
+repository = "https://github.com/riantr/IPTapDance"
 
 license = "MIT"
 
