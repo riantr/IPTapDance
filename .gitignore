@@ -6,3 +6,5 @@ target
 .moonagent/
 # runtime log
 ipflip.log
+moonx-rotate.log
+moonx-monitor*.csv

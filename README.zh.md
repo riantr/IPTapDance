@@ -74,35 +74,54 @@ moonx ipflip.mbtx --block-inbound 11724
 moonx ipflip.mbtx --block-inbound "C:\...\wpscloudsvr.exe"
 ```
 
-## 计划任务模式（每分钟单次执行）
+## 常驻运行（moonx，推荐方式）
 
-长驻轮换循环在每轮之间会执行 `@async.sleep(60s)`；在部分机器上这次等待会偶发卡死
-（日志停在某一轮、进程线程全部 Wait、不再推进）。规避方式是不再用长驻进程，而是
-让 Windows 计划任务每分钟拉起一次单轮执行：
-
-- `--once`：只跑一轮轮换后退出，不会进入 60 秒长休眠；
-- `--block-duration 50ms --block-interval 0`：`--block-interval 0` 让首次阻塞检查
-  立即到期（`now >= start + 0`），于是每次运行都先暂停 50ms 再轮换一次。
-
-仓库自带安装/卸载脚本（需管理员 PowerShell）：
+以管理员 PowerShell 启动一次，`moonx riantr/IPTapDance@latest` 作为常驻进程运行：
+每 60 秒先暂停 50ms，再轮换 IPv4 + IPv6 各一个地址。
 
 ```powershell
-# 注册计划任务 IPTapDanceBlock：SYSTEM / 最高权限 / 每分钟一次
-# （默认与程序一致：IPv4 + IPv6 轮换 + 每轮 50ms 阻塞）
-powershell -ExecutionPolicy Bypass -File scripts\install-minute-task.ps1
+# 启动：先卸载旧的 IPTapDanceBlock 计划任务，再在后台拉起 moonx（UAC 会弹一次）
+powershell -ExecutionPolicy Bypass -File scripts\start-moonx-rotate.ps1
 
 # 只轮换 IPv4 时加 -NoV6
-powershell -ExecutionPolicy Bypass -File scripts\install-minute-task.ps1 -NoV6
+powershell -ExecutionPolicy Bypass -File scripts\start-moonx-rotate.ps1 -NoV6
 
-# 卸载
-powershell -ExecutionPolicy Bypass -File scripts\uninstall-minute-task.ps1
+# 停止
+powershell -ExecutionPolicy Bypass -File scripts\stop-moonx-rotate.ps1
 ```
 
-- 脚本会把工作目录设为仓库根目录，日志仍写入 `ipflip.log`；
-- 可调参数：`-TaskName`、`-BlockDuration`（默认 `50ms`）、`-IntervalMinutes`（默认 `1`）；
-- 验证（管理员）：`Get-ScheduledTaskInfo -TaskName IPTapDanceBlock`，或看
-  `ipflip.log` 每分钟出现 `block: pausing 50ms` → `changed -> ...` → `done: 1 change(s) in 1 cycle(s)`；
-- 任务不会清理最后一个地址，卸载后如需恢复请手动设置原 IPv4 并重启网卡。
+- `scripts\moonx-rotate-supervisor.ps1` 是后台守护进程：moonx 若意外退出，10 秒后自动重启
+  （30 秒内反复退出会退避重试），因此不再需要每分钟拉起的计划任务；
+- 工作目录为仓库根目录，程序日志仍写入 `ipflip.log`；守护进程自身日志在 `moonx-rotate.log`；
+- 默认不随开机自启；需要开机即跑时，把启动脚本放进开机启动项，或改用下面的计划任务模式。
+
+### 监控效果
+
+```powershell
+# 每分钟采样一次，写入 moonx-monitor.csv：
+# moonx 是否存活 / ipflip.log 行数与最新时间戳 / 当前 IPv4 与 IPv6 / 日志停滞秒数
+powershell -ExecutionPolicy Bypass -File scripts\watch-moonx-rotate.ps1 -Minutes 30
+```
+
+日志停滞超过 300s 会在 `note` 列标记 `log_stale_..._suspected_hang`，用来发现
+Wasm 运行时卡死（进程还在但不再推进）。正常时每分钟一组：
+
+```
+block: pausing 50ms -> pick/changed -> 192.168.1.x -> v6 pick/v6 changed -> done: 2 change(s)
+```
+
+## 计划任务模式（备用：每分钟单次执行）
+
+只有需要"开机即跑、不依赖登录会话"时才用；仓库仍保留安装/卸载脚本（管理员）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-minute-task.ps1        # 注册（默认含 IPv6）
+powershell -ExecutionPolicy Bypass -File scripts\install-minute-task.ps1 -NoV6  # 只轮换 IPv4
+powershell -ExecutionPolicy Bypass -File scripts\uninstall-minute-task.ps1      # 卸载
+```
+
+该模式用 `--once --block-duration 50ms --block-interval 0` 每分钟拉起一次单轮执行，
+规避长驻循环里 `@async.sleep(60s)` 偶发卡死；不要与上面的常驻运行同时启用。
 
 ## 配置选项
 
@@ -147,7 +166,7 @@ block.mbt     Windows 防火墙：远端端点规则、按进程入站规则、�
 log.mbt       日志（ipflip.log）与监控共享状态
 main.mbt      CLI 解析与分发（根包可执行入口，moonx 坐标 riantr/IPTapDance）
 ipflip.mbtx   单文件 moonx 版（由上述模块拼接生成，勿手改）
-scripts/      计划任务安装/卸载脚本（每分钟单次执行，避开长驻循环）
+scripts/      启动/停止/守护/监控脚本（moonx 常驻运行）与计划任务兜底脚本
 ```
 
 运行时日志写入 `ipflip.log`（已在 `.gitignore` 中）。
