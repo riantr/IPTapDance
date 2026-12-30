@@ -66,6 +66,36 @@ moonx ipflip.mbtx --block-inbound 11724
 moonx ipflip.mbtx --block-inbound "C:\...\wpscloudsvr.exe"
 ```
 
+## 计划任务模式（每分钟单次执行）
+
+长驻轮换循环在每轮之间会执行 `@async.sleep(60s)`；在部分机器上这次等待会偶发卡死
+（日志停在某一轮、进程线程全部 Wait、不再推进）。规避方式是不再用长驻进程，而是
+让 Windows 计划任务每分钟拉起一次单轮执行：
+
+- `--once`：只跑一轮轮换后退出，不会进入 60 秒长休眠；
+- `--block-duration 50ms --block-interval 0`：`--block-interval 0` 让首次阻塞检查
+  立即到期（`now >= start + 0`），于是每次运行都先暂停 50ms 再轮换一次。
+
+仓库自带安装/卸载脚本（需管理员 PowerShell）：
+
+```powershell
+# 注册计划任务 IPTapDanceBlock：SYSTEM / 最高权限 / 每分钟一次
+powershell -ExecutionPolicy Bypass -File scripts\install-minute-task.ps1
+
+# 需要同时轮换 IPv6 时加 -V6
+powershell -ExecutionPolicy Bypass -File scripts\install-minute-task.ps1 -V6
+
+# 卸载
+powershell -ExecutionPolicy Bypass -File scripts\uninstall-minute-task.ps1
+```
+
+- 脚本会把工作目录设为仓库根目录，日志仍写入 `ipflip.log`；
+- 可调参数：`-TaskName`、`-BlockDuration`（默认 `50ms`）、`-IntervalMinutes`（默认 `1`）；
+- 验证（管理员）：`Get-ScheduledTaskInfo -TaskName IPTapDanceBlock`，或看
+  `ipflip.log` 每分钟出现 `block: pausing 0s` → `changed -> ...` → `done: 1 change(s) in 1 cycle(s)`
+  （日志按整数秒打印，显示 0s，实际休眠 50ms）；
+- 任务不会清理最后一个地址，卸载后如需恢复请手动设置原 IPv4 并重启网卡。
+
 ## 配置选项
 
 | 选项 | 说明 | 默认 |
@@ -109,6 +139,7 @@ block.mbt     Windows 防火墙：远端端点规则、按进程入站规则、�
 log.mbt       日志（ipflip.log）与监控共享状态
 cmd/main/     CLI 解析与分发
 ipflip.mbtx   单文件 moonx 版（由上述模块拼接生成，勿手改）
+scripts/      计划任务安装/卸载脚本（每分钟单次执行，避开长驻循环）
 ```
 
 运行时日志写入 `ipflip.log`（已在 `.gitignore` 中）。
