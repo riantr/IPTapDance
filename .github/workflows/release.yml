@@ -24,10 +24,10 @@ jobs:
           echo "$HOME/.moon/bin" >> $GITHUB_PATH
 
       - name: Install credentials
-        if: ${{ secrets.MOONCAKES_TOKEN != '' }}
+        if: ${{ secrets.MOONCAKES_TOKEN }}
         run: |
           mkdir -p "$HOME/.moon"
-          printf '{\"token\":\"%s\",\"username\":\"%s\"}\n' \
+          printf '{"token":"%s","username":"%s"}\n' \
             "$MOONCAKES_TOKEN" "$MOONCAKES_USERNAME" > "$HOME/.moon/credentials.json"
           echo "credentials installed"
 
@@ -35,9 +35,9 @@ jobs:
         run: moon build --target wasm
 
       - name: Publish to mooncakes.io
-        if: ${{ secrets.MOONCAKES_TOKEN != '' }}
+        if: ${{ secrets.MOONCAKES_TOKEN }}
         run: moon publish
 
       - name: Publish skipped (no MOONCAKES_TOKEN secret)
-        if: ${{ secrets.MOONCAKES_TOKEN == '' }}
+        if: ${{ !secrets.MOONCAKES_TOKEN }}
         run: echo "::warning::MOONCAKES_TOKEN secret missing; publish skipped"
