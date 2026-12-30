@@ -39,6 +39,17 @@ fn sample_ms(range : DurationRange?) -> Int32 {
 }
 
 ///|
+/// Render a pause length for logs: whole seconds keep the `Ns` form, shorter
+/// or fractional pauses are shown in milliseconds so 50 ms does not print 0s.
+fn pause_text(ms : Int32) -> String {
+  if ms >= 1000 && ms % 1000 == 0 {
+    (ms / 1000).to_string() + "s"
+  } else {
+    ms.to_string() + "ms"
+  }
+}
+
+///|
 /// Perform one rotation: find a free address and apply it.
 ///
 /// The pool is always re-examined immediately before the change, never reused
@@ -438,9 +449,9 @@ pub async fn run_loop(original : Config) -> Unit {
       if @async.now() >= at {
         let pause = sample_ms(cfg.block_duration)
         if cfg.dry_run {
-          log("block: would pause " + (pause / 1000).to_string() + "s")
+          log("block: would pause " + pause_text(pause))
         } else {
-          log("block: pausing " + (pause / 1000).to_string() + "s")
+          log("block: pausing " + pause_text(pause))
           // `0` is a valid zero-length block: log the event and reschedule,
           // but skip the sleep so the loop stays responsive.
           if pause > 0 {

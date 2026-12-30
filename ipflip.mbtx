@@ -16,7 +16,7 @@ import {
 // Run with:  moonx ipflip.mbtx [options]
 //
 // Generated from config.mbt / shell.mbt / scan.mbt / adapter.mbt /
-// log.mbt / block.mbt / monitor.mbt / rotate.mbt / cmd/main/main.mbt.
+// log.mbt / block.mbt / monitor.mbt / rotate.mbt / main.mbt.
 // The native project in this directory remains the source of truth;
 // regenerate after any change.
 // =====================================================================
@@ -58,11 +58,11 @@ pub(all) struct Config {
   mut gateway : String
   /// Statically configured DNS servers. Empty means "leave DNS untouched".
   mut dns : Array[String]
-  /// Explicit refresh interval. `None` means the default 2 minutes.
+  /// Explicit refresh interval. `None` means the default 1 minute.
   mut interval_ms : Int32?
-  /// Random pause length. `None` disables blocking. Default is fixed 5 seconds.
+  /// Random pause length. `None` disables blocking. Default is fixed 50 ms.
   mut block_duration : DurationRange?
-  /// Delay between blocks. `None` disables blocking. Default is fixed 10 minutes.
+  /// Delay between blocks. `None` disables blocking. Default is fixed 1 minute.
   mut block_interval : DurationRange?
   /// Per-host ICMP timeout of the pre-change subnet sweep, in milliseconds.
   mut sweep_timeout_ms : Int32
@@ -74,7 +74,7 @@ pub(all) struct Config {
   mut dry_run : Bool
   /// Classify the whole subnet before picking, instead of drawing at random.
   mut full_scan : Bool
-  /// Rotate a second, static IPv6 address in parallel with IPv4.
+  /// Rotate a second, static IPv6 address in parallel with IPv4 (default on).
   mut v6_enabled : Bool
   /// The /64 network prefix used for IPv6, e.g. `240e:331:2463:f700`.
   mut v6_prefix : String
@@ -115,8 +115,8 @@ pub(all) struct Config {
 }
 
 ///|
-/// Default refresh interval: 2 minutes, used when no interval is supplied.
-pub let default_interval_ms : Int32 = 120_000
+/// Default refresh interval: 1 minute, used when no interval is supplied.
+pub let default_interval_ms : Int32 = 60_000
 
 ///|
 /// Default: no explicit range, so any free address in the subnet can be used.
@@ -133,8 +133,8 @@ pub fn Config::default() -> Config {
     // be an unrequested change. Pass `--dns` to force static servers.
     dns: [],
     interval_ms: None,
-    block_duration: Some({ min_ms: 5_000, max_ms: 5_000, }),
-    block_interval: Some({ min_ms: 600_000, max_ms: 600_000, }),
+    block_duration: Some({ min_ms: 50, max_ms: 50, }),
+    block_interval: Some({ min_ms: 60_000, max_ms: 60_000, }),
     // The whole /24 is swept with asynchronous pings, so the timeout is paid
     // once rather than per address. 200 ms is plenty on a wired LAN and keeps
     // a full sweep under a second.
@@ -146,7 +146,7 @@ pub fn Config::default() -> Config {
     // cycle costs a few hundred milliseconds. `--full-scan` opts back into the
     // slower whole-subnet classification.
     full_scan: false,
-    v6_enabled: false,
+    v6_enabled: true,
     v6_prefix: "auto",
     v6_start_iid: 0x100,
     v6_end_iid: 0x244,
@@ -230,7 +230,7 @@ pub fn Config::set_end(self : Config, host : Int32) -> Unit {
 }
 
 ///|
-/// Effective refresh interval in milliseconds. Falls back to 2 minutes when
+/// Effective refresh interval in milliseconds. Falls back to 1 minute when
 /// the user did not supply `--interval`.
 pub fn Config::interval(self : Config) -> Int32 {
   match self.interval_ms {
@@ -576,7 +576,6 @@ pub fn Config::v6_iid_of(self : Config, ip : String) -> Int32? {
     None => None
   }
 }
-
 // ----- shell -----
 
 ///|
@@ -698,7 +697,6 @@ pub fn split_lines(s : String) -> Array[String] {
   }
   out
 }
-
 // ----- scan -----
 
 ///|
@@ -1179,7 +1177,6 @@ pub async fn Config::pick_free_v6(
     exhausted: true,
   }
 }
-
 // ----- adapter -----
 
 ///|
@@ -1601,7 +1598,6 @@ pub async fn set_v6_dad_transmits(iface : String, n : Int32) -> Bool {
   ])
   out.exit_code == 0
 }
-
 // ----- log -----
 
 ///|
@@ -1658,7 +1654,6 @@ pub async fn log(msg : String) -> Unit {
     _ => ()
   }
 }
-
 // ----- block -----
 
 ///|
@@ -2456,7 +2451,6 @@ pub async fn kill_matching(endpoints : Array[RemoteEndpoint]) -> Array[String] {
   }
   killed
 }
-
 // ----- monitor -----
 
 ///|
@@ -3299,7 +3293,6 @@ pub async fn run_monitor_once(
   println("")
   println(table_text(rows, 50, 0, -1, clip_pids, blocked))
 }
-
 // ----- rotate -----
 
 ///|
@@ -3339,6 +3332,17 @@ fn sample_ms(range : DurationRange?) -> Int32 {
         r.min_ms + @random.int32(limit=width)
       }
     None => 0
+  }
+}
+
+///|
+/// Render a pause length for logs: whole seconds keep the `Ns` form, shorter
+/// or fractional pauses are shown in milliseconds so 50 ms does not print 0s.
+fn pause_text(ms : Int32) -> String {
+  if ms >= 1000 && ms % 1000 == 0 {
+    (ms / 1000).to_string() + "s"
+  } else {
+    ms.to_string() + "ms"
   }
 }
 
@@ -3742,9 +3746,9 @@ pub async fn run_loop(original : Config) -> Unit {
       if @async.now() >= at {
         let pause = sample_ms(cfg.block_duration)
         if cfg.dry_run {
-          log("block: would pause " + (pause / 1000).to_string() + "s")
+          log("block: would pause " + pause_text(pause))
         } else {
-          log("block: pausing " + (pause / 1000).to_string() + "s")
+          log("block: pausing " + pause_text(pause))
           // `0` is a valid zero-length block: log the event and reschedule,
           // but skip the sleep so the loop stays responsive.
           if pause > 0 {
@@ -3802,7 +3806,6 @@ pub async fn run_loop(original : Config) -> Unit {
     " cycle(s)",
   )
 }
-
 // ----- CLI -----
 
 ///|
@@ -3811,25 +3814,25 @@ pub async fn run_loop(original : Config) -> Unit {
 ///|
 fn usage() -> String {
   let lines : Array[String] = [
-    "ipflip - rotate the local IPv4 address to a free address every N minutes", "",
-    "Usage: moonx ipflip.mbtx [options]", "", "Options:", "  --iface <name>     adapter name passed to netsh        (default 以太网)",
+    "ipflip - rotate local IPv4/IPv6 addresses and pause periodically", "", "Usage: ipflip [options]",
+    "", "Options:", "  --iface <name>     adapter name passed to netsh        (default 以太网)",
     "  --prefix <a.b.c>   first three octets of the pool      (default 192.168.1)",
     "  --range <spec>     optional target range, e.g. 100-244 or all", "                     (default: whole subnet 1-254)",
     "  --start <n>        lowest host octet (implies an explicit range)", "  --end <n>          highest host octet (implies an explicit range)",
     "  --mask <m>         subnet mask                         (default 255.255.255.0)",
     "  --gateway <ip>     default gateway                     (default 192.168.1.1)",
     "  --dns <a,b>        force static DNS servers (default: leave DNS untouched)",
-    "  --interval <min>   minutes between changes             (default 2)", "  --sweep-timeout <ms> per-host ICMP timeout of the sweep (default 200)",
+    "  --interval <min>   minutes between changes             (default 1)", "  --sweep-timeout <ms> per-host ICMP timeout of the sweep (default 200)",
     "  --max-probes <n>   random probes before full-scan fallback (default 10)",
-    "  --block-duration <s|s-s>  pause length in seconds (default 5, 0 = no pause)",
-    "  --block-interval <m|m-m>  minutes between pauses (default 10)", "  --no-block         disable random blocking",
-    "  --v6               rotate IPv6 in parallel with IPv4", "  --v6-prefix <p|auto> /64 prefix; auto detects the current global prefix",
+    "  --block-duration <t|t-t>  pause length, ms/s suffix (default 50ms, 0 = off)",
+    "  --block-interval <m|m-m>  minutes between pauses (default 1)", "  --no-block         disable random blocking",
+    "  --v6               rotate IPv6 in parallel with IPv4 (default: on)", "  --v6-prefix <p|auto> /64 prefix; auto detects the current global prefix",
     "  --v6-range <a-b>   IID pool, decimal or 0x/:: (default 100-244)", "  --v6-gateway <ip>  IPv6 gateway excluded from the pool",
     "  --v6-dns <a,b>     static IPv6 DNS servers", "  --monitor          htop-style outbound TCP monitor (arrows select, k/F9 kill)",
     "  --monitor-once     print one outbound snapshot and exit", "  --monitor-refresh <ms|s>  monitor refresh interval          (default 1s)",
     "  --monitor-scope <external|all>  peer filter                 (default external)",
     "  --with-rotate      rotate IPs while monitoring (implies --v6 dual-stack)",
-    "  --no-v6            disable IPv6 even with --with-rotate", "  --no-clip-alert    disable clipboard-read + outbound detection",
+    "  --no-v6            disable IPv6 rotation", "  --no-clip-alert    disable clipboard-read + outbound detection",
     "  --clip-window <ms|s> clipboard-read lookback window          (default 15s)",
     "  --tx-alert <kb|mb|bps> red TX threshold; 0 disables          (default 1mb)",
     "  --block-remote <ep> block outbound TCP to a peer, e.g. [240e:930:c300:100::98]:443",
@@ -3849,7 +3852,7 @@ fn usage() -> String {
     "  the monitor is a placeholder for an unresolved PID, not a real process name.",
     "  a PID without a readable path falls back to its current listening ports;",
     "  port rules are shared by every process using that port.", "", "Must run from an elevated shell (Run as administrator) to change the address",
-    "or to install/remove firewall blocks.",
+    "or to install/remove firewall blocks.", "", "Defaults: IPv4 + IPv6 rotation every 1 minute, 50 ms pause every 1 minute.",
   ]
   lines.join("\n")
 }

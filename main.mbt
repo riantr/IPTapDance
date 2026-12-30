@@ -4,25 +4,25 @@
 ///|
 fn usage() -> String {
   let lines : Array[String] = [
-    "ipflip - rotate the local IPv4 address to a free address every N minutes", "",
-    "Usage: ipflip [options]", "", "Options:", "  --iface <name>     adapter name passed to netsh        (default 以太网)",
+    "ipflip - rotate local IPv4/IPv6 addresses and pause periodically", "", "Usage: ipflip [options]",
+    "", "Options:", "  --iface <name>     adapter name passed to netsh        (default 以太网)",
     "  --prefix <a.b.c>   first three octets of the pool      (default 192.168.1)",
     "  --range <spec>     optional target range, e.g. 100-244 or all", "                     (default: whole subnet 1-254)",
     "  --start <n>        lowest host octet (implies an explicit range)", "  --end <n>          highest host octet (implies an explicit range)",
     "  --mask <m>         subnet mask                         (default 255.255.255.0)",
     "  --gateway <ip>     default gateway                     (default 192.168.1.1)",
     "  --dns <a,b>        force static DNS servers (default: leave DNS untouched)",
-    "  --interval <min>   minutes between changes             (default 2)", "  --sweep-timeout <ms> per-host ICMP timeout of the sweep (default 200)",
+    "  --interval <min>   minutes between changes             (default 1)", "  --sweep-timeout <ms> per-host ICMP timeout of the sweep (default 200)",
     "  --max-probes <n>   random probes before full-scan fallback (default 10)",
-    "  --block-duration <s|s-s>  pause length in seconds (default 5, 0 = no pause)",
-    "  --block-interval <m|m-m>  minutes between pauses (default 10)", "  --no-block         disable random blocking",
-    "  --v6               rotate IPv6 in parallel with IPv4", "  --v6-prefix <p|auto> /64 prefix; auto detects the current global prefix",
+    "  --block-duration <t|t-t>  pause length, ms/s suffix (default 50ms, 0 = off)",
+    "  --block-interval <m|m-m>  minutes between pauses (default 1)", "  --no-block         disable random blocking",
+    "  --v6               rotate IPv6 in parallel with IPv4 (default: on)", "  --v6-prefix <p|auto> /64 prefix; auto detects the current global prefix",
     "  --v6-range <a-b>   IID pool, decimal or 0x/:: (default 100-244)", "  --v6-gateway <ip>  IPv6 gateway excluded from the pool",
     "  --v6-dns <a,b>     static IPv6 DNS servers", "  --monitor          htop-style outbound TCP monitor (arrows select, k/F9 kill)",
     "  --monitor-once     print one outbound snapshot and exit", "  --monitor-refresh <ms|s>  monitor refresh interval          (default 1s)",
     "  --monitor-scope <external|all>  peer filter                 (default external)",
     "  --with-rotate      rotate IPs while monitoring (implies --v6 dual-stack)",
-    "  --no-v6            disable IPv6 even with --with-rotate", "  --no-clip-alert    disable clipboard-read + outbound detection",
+    "  --no-v6            disable IPv6 rotation", "  --no-clip-alert    disable clipboard-read + outbound detection",
     "  --clip-window <ms|s> clipboard-read lookback window          (default 15s)",
     "  --tx-alert <kb|mb|bps> red TX threshold; 0 disables          (default 1mb)",
     "  --block-remote <ep> block outbound TCP to a peer, e.g. [240e:930:c300:100::98]:443",
@@ -42,7 +42,7 @@ fn usage() -> String {
     "  the monitor is a placeholder for an unresolved PID, not a real process name.",
     "  a PID without a readable path falls back to its current listening ports;",
     "  port rules are shared by every process using that port.", "", "Must run from an elevated shell (Run as administrator) to change the address",
-    "or to install/remove firewall blocks.",
+    "or to install/remove firewall blocks.", "", "Defaults: IPv4 + IPv6 rotation every 1 minute, 50 ms pause every 1 minute.",
   ]
   lines.join("\n")
 }
@@ -59,7 +59,7 @@ fn to_int(s : String) -> Int32? {
 fn parse_iid(s : String) -> Int32? {
   let t = s.trim().to_owned()
   if t.has_prefix("0x") || t.has_prefix("::") {
-    @lib.parse_hex32(t[2:].to_owned())
+    parse_hex32(t[2:].to_owned())
   } else {
     to_int(t)
   }
@@ -210,7 +210,7 @@ fn parse_rate(s : String) -> Int64? {
 
 ///|
 /// Parse one endpoint of `--range`: either a host octet or a full IPv4 address.
-fn parse_endpoint(cfg : @lib.Config, s : String) -> Int32? {
+fn parse_endpoint(cfg : Config, s : String) -> Int32? {
   if s.contains(".") {
     cfg.host_of(s)
   } else {
@@ -221,7 +221,7 @@ fn parse_endpoint(cfg : @lib.Config, s : String) -> Int32? {
 ///|
 /// Apply an optional `--range` value. `all` clears the range back to the whole
 /// subnet; otherwise the spec is `<start>-<end>` with host numbers or full IPs.
-fn apply_range(cfg : @lib.Config, v : String) -> Result[Unit, String] {
+fn apply_range(cfg : Config, v : String) -> Result[Unit, String] {
   let spec = v.trim().to_owned()
   if spec.equal_ignore_ascii_case("all") ||
     spec.equal_ignore_ascii_case("any") ||
@@ -271,8 +271,8 @@ fn apply_range(cfg : @lib.Config, v : String) -> Result[Unit, String] {
 /// The second element of the result is the mode: `0` rotation loop, `1` a
 /// single random pick, `2` a full occupancy dump, `3` interactive monitor,
 /// `4` one-shot monitor snapshot, `5` firewall actions only.
-fn parse_args(args : Array[String]) -> Result[(@lib.Config, Int32), String] {
-  let cfg = @lib.Config::default()
+fn parse_args(args : Array[String]) -> Result[(Config, Int32), String] {
+  let cfg = Config::default()
   let mut i = 0
   let mut mode = 0
   // Deferred until parsing finishes so full-IP endpoints see the final prefix.
@@ -476,7 +476,7 @@ fn parse_args(args : Array[String]) -> Result[(@lib.Config, Int32), String] {
             if s == "" {
               continue
             }
-            match @lib.parse_remote_endpoint(s) {
+            match parse_remote_endpoint(s) {
               Ok(ep) =>
                 if cur == "block-remote" {
                   cfg.blocked_endpoints.push(ep)
@@ -632,8 +632,8 @@ fn parse_args(args : Array[String]) -> Result[(@lib.Config, Int32), String] {
 ///
 /// This is the fast path: no full-subnet classification, just one probe per
 /// candidate and an early exit as soon as an address answers nothing.
-async fn print_pick(cfg : @lib.Config) -> Unit {
-  let state = @lib.read_adapter(cfg.iface, cfg.prefix)
+async fn print_pick(cfg : Config) -> Unit {
+  let state = read_adapter(cfg.iface, cfg.prefix)
   let pick = cfg.pick_free(state.host, max_probes=cfg.max_probes)
   println("adapter : " + cfg.iface)
   println("current : " + (if state.ip == "" { "(none)" } else { state.ip }))
@@ -681,8 +681,8 @@ async fn print_pick(cfg : @lib.Config) -> Unit {
 
 ///|
 /// Print the full occupancy of the pool and exit.
-async fn print_scan(cfg : @lib.Config) -> Unit {
-  let state = @lib.read_adapter(cfg.iface, cfg.prefix)
+async fn print_scan(cfg : Config) -> Unit {
+  let state = read_adapter(cfg.iface, cfg.prefix)
   let scan = cfg.scan(state.host)
   println("adapter : " + cfg.iface)
   println("current : " + (if state.ip == "" { "(none)" } else { state.ip }))
@@ -746,13 +746,13 @@ async fn main {
     Ok((cfg, mode)) => {
       // Firewall rules are applied before any other mode: monitoring a block
       // should show the live state, and a block-only run needs no rotation.
-      @lib.apply_blocks(cfg)
+      apply_blocks(cfg)
       if mode == 1 {
         print_pick(cfg)
       } else if mode == 2 {
         print_scan(cfg)
       } else if mode == 3 {
-        @lib.run_monitor(
+        run_monitor(
           cfg.monitor_refresh_ms,
           cfg.monitor_external_only,
           if cfg.monitor_with_rotate {
@@ -767,7 +767,7 @@ async fn main {
           cfg.blocked_endpoints,
         )
       } else if mode == 4 {
-        @lib.run_monitor_once(
+        run_monitor_once(
           cfg.monitor_external_only,
           cfg.monitor_clip_alert,
           cfg.monitor_clip_window_ms,
@@ -775,7 +775,7 @@ async fn main {
           cfg.blocked_endpoints,
         )
       } else if mode != 5 {
-        @lib.run_loop(cfg)
+        run_loop(cfg)
       }
     }
   }

@@ -34,11 +34,11 @@ pub(all) struct Config {
   mut gateway : String
   /// Statically configured DNS servers. Empty means "leave DNS untouched".
   mut dns : Array[String]
-  /// Explicit refresh interval. `None` means the default 2 minutes.
+  /// Explicit refresh interval. `None` means the default 1 minute.
   mut interval_ms : Int32?
-  /// Random pause length. `None` disables blocking. Default is fixed 5 seconds.
+  /// Random pause length. `None` disables blocking. Default is fixed 50 ms.
   mut block_duration : DurationRange?
-  /// Delay between blocks. `None` disables blocking. Default is fixed 10 minutes.
+  /// Delay between blocks. `None` disables blocking. Default is fixed 1 minute.
   mut block_interval : DurationRange?
   /// Per-host ICMP timeout of the pre-change subnet sweep, in milliseconds.
   mut sweep_timeout_ms : Int32
@@ -50,7 +50,7 @@ pub(all) struct Config {
   mut dry_run : Bool
   /// Classify the whole subnet before picking, instead of drawing at random.
   mut full_scan : Bool
-  /// Rotate a second, static IPv6 address in parallel with IPv4.
+  /// Rotate a second, static IPv6 address in parallel with IPv4 (default on).
   mut v6_enabled : Bool
   /// The /64 network prefix used for IPv6, e.g. `240e:331:2463:f700`.
   mut v6_prefix : String
@@ -91,8 +91,8 @@ pub(all) struct Config {
 }
 
 ///|
-/// Default refresh interval: 2 minutes, used when no interval is supplied.
-pub let default_interval_ms : Int32 = 120_000
+/// Default refresh interval: 1 minute, used when no interval is supplied.
+pub let default_interval_ms : Int32 = 60_000
 
 ///|
 /// Default: no explicit range, so any free address in the subnet can be used.
@@ -109,8 +109,8 @@ pub fn Config::default() -> Config {
     // be an unrequested change. Pass `--dns` to force static servers.
     dns: [],
     interval_ms: None,
-    block_duration: Some({ min_ms: 5_000, max_ms: 5_000, }),
-    block_interval: Some({ min_ms: 600_000, max_ms: 600_000, }),
+    block_duration: Some({ min_ms: 50, max_ms: 50, }),
+    block_interval: Some({ min_ms: 60_000, max_ms: 60_000, }),
     // The whole /24 is swept with asynchronous pings, so the timeout is paid
     // once rather than per address. 200 ms is plenty on a wired LAN and keeps
     // a full sweep under a second.
@@ -122,7 +122,7 @@ pub fn Config::default() -> Config {
     // cycle costs a few hundred milliseconds. `--full-scan` opts back into the
     // slower whole-subnet classification.
     full_scan: false,
-    v6_enabled: false,
+    v6_enabled: true,
     v6_prefix: "auto",
     v6_start_iid: 0x100,
     v6_end_iid: 0x244,
@@ -206,7 +206,7 @@ pub fn Config::set_end(self : Config, host : Int32) -> Unit {
 }
 
 ///|
-/// Effective refresh interval in milliseconds. Falls back to 2 minutes when
+/// Effective refresh interval in milliseconds. Falls back to 1 minute when
 /// the user did not supply `--interval`.
 pub fn Config::interval(self : Config) -> Int32 {
   match self.interval_ms {

@@ -2,7 +2,7 @@ param(
   [string]$TaskName = 'IPTapDanceBlock',
   [string]$BlockDuration = '50ms',
   [int]$IntervalMinutes = 1,
-  [switch]$V6
+  [switch]$NoV6
 )
 $ErrorActionPreference = 'Stop'
 
@@ -17,6 +17,8 @@ $ErrorActionPreference = 'Stop'
 # How the 50 ms block still fires every run: with --block-interval 0 the first
 # block check (now >= start + 0) is due immediately, so the run pauses for
 # --block-duration before rotating. --once makes it exit after one cycle.
+# IPv6 rotation is on by default (same as the program defaults); pass -NoV6 to
+# keep IPv4 only.
 #
 # Requires an elevated (Administrator) PowerShell.
 
@@ -35,7 +37,7 @@ if ($IntervalMinutes -lt 1) {
 }
 
 $repo = Split-Path $PSScriptRoot -Parent
-$exe  = Join-Path $repo '_build\native\debug\build\cmd\main\main.exe'
+$exe  = Join-Path $repo '_build\native\debug\build\IPTapDance.exe'
 if (-not (Test-Path -LiteralPath $exe)) {
   Push-Location -LiteralPath $repo
   try {
@@ -47,7 +49,7 @@ if (-not (Test-Path -LiteralPath $exe)) {
 }
 
 $cliArgs = @('--once', '--block-duration', $BlockDuration, '--block-interval', '0')
-if ($V6) { $cliArgs += @('--v6', '--v6-prefix', 'auto') }
+if ($NoV6) { $cliArgs += '--no-v6' }
 
 # WorkingDirectory must be the repo root: ipflip.log is written relative to CWD.
 $action = New-ScheduledTaskAction -Execute $exe -Argument ($cliArgs -join ' ') -WorkingDirectory $repo

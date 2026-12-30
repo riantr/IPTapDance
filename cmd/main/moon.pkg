@@ -1,7 +1,0 @@
-import {
-  "riantr/IPTapDance" @lib,
-  "moonbitlang/core/env",
-  "moonbitlang/core/string",
-}
-
-pkgtype(kind: "executable")

@@ -3,6 +3,9 @@ import {
   "moonbitlang/core/async/fs",
   "moonbitlang/core/async/process",
   "moonbitlang/core/async/semaphore",
+  "moonbitlang/core/env",
   "moonbitlang/core/random",
   "moonbitlang/core/string",
 }
+
+pkgtype(kind: "executable")
