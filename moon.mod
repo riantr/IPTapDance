@@ -11,13 +11,13 @@
 
 name = "riantr/IPTapDance"
 
-version = "0.1.0"
+version = "0.1.1"
 
 readme = "README.mbt.md"
 
 repository = "https://gitee.com/ren-yongxiang/IPTapDance"
 
-license = "Apache-2.0"
+license = "MIT"
 
 keywords = [ ]
 
