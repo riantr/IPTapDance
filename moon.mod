@@ -11,9 +11,9 @@
 
 name = "riantr/IPTapDance"
 
-version = "0.1.3"
+version = "0.1.4"
 
-readme = "README.mbt.md"
+readme = "docs/README.mbt.md"
 
 repository = "https://github.com/riantr/IPTapDance"
 

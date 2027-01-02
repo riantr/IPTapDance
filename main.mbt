@@ -29,6 +29,10 @@ fn usage() -> String {
     "  --unblock-remote <ep>  remove a previous block; --list-blocks shows all rules",
     "  --block-inbound <pid|name|path>  block inbound for one process or program",
     "  --unblock-inbound <name|path>   remove an inbound program block", "  --block-keep       keep existing connections when installing a block",
+    "  --lan-stealth      LAN stealth: block LAN probes, disable discovery services and NetBIOS",
+    "  --lan-stealth-off  remove stealth rules and restore saved service/NetBIOS state",
+    "  --egress-url <url> plain-text echo URL to read the public egress IP (starts egress loop)",
+    "  --rotate-cmd <cmd> PowerShell command run each egress cycle to switch the public IP",
     "  --times <n>        number of changes, 0 = forever      (default 0)", "  --once             perform exactly one change",
     "  --dry-run          scan and report, never touch the adapter", "  --full-scan        classify the whole subnet before picking (slower)",
     "  --scan             draw random addresses until one is free, print it and exit",
@@ -330,6 +334,18 @@ fn parse_args(args : Array[String]) -> Result[(Config, Int32), String] {
         cfg.block_keep_existing = true
         need = false
       }
+      "--lan-stealth" => {
+        cfg.lan_stealth = true
+        block_requested = true
+        need = false
+      }
+      "--lan-stealth-off" => {
+        cfg.lan_stealth_off = true
+        block_requested = true
+        need = false
+      }
+      "--egress-url" => cur = "egress-url"
+      "--rotate-cmd" => cur = "rotate-cmd"
       "--list-blocks" => {
         cfg.list_blocks = true
         need = false
@@ -577,6 +593,22 @@ fn parse_args(args : Array[String]) -> Result[(Config, Int32), String] {
                 "--block-interval expects <m> or <min>-<max>, got " + v,
               )
           }
+        "egress-url" => {
+          let t = v.trim().to_owned()
+          if !(t.has_prefix("http://") || t.has_prefix("https://")) {
+            return Err(
+              "--egress-url expects an http:// or https:// URL, got " + v,
+            )
+          }
+          cfg.egress_url = t
+        }
+        "rotate-cmd" => {
+          let t = v.trim().to_owned()
+          if t == "" {
+            return Err("--rotate-cmd must not be empty")
+          }
+          cfg.rotate_cmd = t
+        }
         _ => return Err("unhandled option " + a)
       }
     }
@@ -619,9 +651,13 @@ fn parse_args(args : Array[String]) -> Result[(Config, Int32), String] {
       )
     }
   }
-  // A firewall-only invocation must not silently start the rotation loop.
-  // Monitor/scan modes still apply the rules first and then run as requested.
-  if block_requested && mode == 0 {
+  // Egress rotation is its own loop: it never touches the adapter, so it gets
+  // its own mode instead of the LAN rotation loop. Firewall actions still run
+  // before the loop (see main). A firewall-only invocation must not silently
+  // start the LAN rotation loop.
+  if mode == 0 && (cfg.egress_url != "" || cfg.rotate_cmd != "") {
+    mode = 6
+  } else if block_requested && mode == 0 {
     mode = 5
   }
   Ok((cfg, mode))
@@ -774,6 +810,8 @@ async fn main {
           cfg.monitor_tx_alert_bps,
           cfg.blocked_endpoints,
         )
+      } else if mode == 6 {
+        run_egress_loop(cfg)
       } else if mode != 5 {
         run_loop(cfg)
       }

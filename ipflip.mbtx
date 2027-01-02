@@ -16,7 +16,7 @@ import {
 // Run with:  moonx ipflip.mbtx [options]
 //
 // Generated from config.mbt / shell.mbt / scan.mbt / adapter.mbt /
-// log.mbt / block.mbt / monitor.mbt / rotate.mbt / main.mbt.
+// log.mbt / block.mbt / stealth.mbt / egress.mbt / monitor.mbt / rotate.mbt / main.mbt.
 // The native project in this directory remains the source of truth;
 // regenerate after any change.
 // =====================================================================
@@ -112,6 +112,17 @@ pub(all) struct Config {
   mut block_keep_existing : Bool
   /// Print the installed ipflip firewall rules and exit.
   mut list_blocks : Bool
+  /// Enable system-level LAN stealth (firewall rules, discovery services,
+  /// NetBIOS over TCP/IP).
+  mut lan_stealth : Bool
+  /// Remove LAN stealth firewall rules and restore saved service/NetBIOS state.
+  mut lan_stealth_off : Bool
+  /// Plain-text echo URL used to read the public egress IP, e.g.
+  /// `https://api.ipify.org`. Empty disables egress verification.
+  mut egress_url : String
+  /// Command run once per egress rotation cycle to switch the public
+  /// egress (proxy switch, dial-up redial, ...). Empty means verify only.
+  mut rotate_cmd : String
 }
 
 ///|
@@ -164,6 +175,10 @@ pub fn Config::default() -> Config {
     unblock_inbound: [],
     block_keep_existing: false,
     list_blocks: false,
+    lan_stealth: false,
+    lan_stealth_off: false,
+    egress_url: "",
+    rotate_cmd: "",
   }
 }
 
@@ -576,6 +591,7 @@ pub fn Config::v6_iid_of(self : Config, ip : String) -> Int32? {
     None => None
   }
 }
+
 // ----- shell -----
 
 ///|
@@ -697,6 +713,7 @@ pub fn split_lines(s : String) -> Array[String] {
   }
   out
 }
+
 // ----- scan -----
 
 ///|
@@ -1177,6 +1194,7 @@ pub async fn Config::pick_free_v6(
     exhausted: true,
   }
 }
+
 // ----- adapter -----
 
 ///|
@@ -1598,6 +1616,7 @@ pub async fn set_v6_dad_transmits(iface : String, n : Int32) -> Bool {
   ])
   out.exit_code == 0
 }
+
 // ----- log -----
 
 ///|
@@ -1654,6 +1673,7 @@ pub async fn log(msg : String) -> Unit {
     _ => ()
   }
 }
+
 // ----- block -----
 
 ///|
@@ -2337,7 +2357,9 @@ pub async fn list_blocks() -> Array[String] {
   let seen : Array[String] = []
   for line in split_lines(out.stdout) {
     let t = line.trim().to_owned()
-    let ipflip_rule = t.contains("ipflip-block-") || t.contains("ipflip-in-")
+    let ipflip_rule = t.contains("ipflip-block-") ||
+      t.contains("ipflip-in-") ||
+      t.contains("ipflip-stealth-")
     if ipflip_rule && !seen.contains(t) {
       seen.push(t)
     }
@@ -2375,6 +2397,30 @@ pub async fn apply_blocks(cfg : Config) -> Unit {
           }
         }
       Err(msg) => println("error: " + msg)
+    }
+  }
+  if cfg.lan_stealth_off {
+    if cfg.dry_run {
+      println(
+        "dry-run: would disable LAN stealth (remove ipflip-stealth-* rules; restore services and NetBIOS)",
+      )
+    } else {
+      match disable_lan_stealth() {
+        Ok(msg) => println(msg)
+        Err(msg) => println("error: " + msg)
+      }
+    }
+  }
+  if cfg.lan_stealth {
+    if cfg.dry_run {
+      println(
+        "dry-run: would enable LAN stealth (LocalSubnet inbound block rules; disable discovery services and NetBIOS over TCP/IP)",
+      )
+    } else {
+      match enable_lan_stealth() {
+        Ok(msg) => println(msg)
+        Err(msg) => println("error: " + msg)
+      }
     }
   }
   for ep in cfg.blocked_endpoints {
@@ -2451,6 +2497,430 @@ pub async fn kill_matching(endpoints : Array[RemoteEndpoint]) -> Array[String] {
   }
   killed
 }
+
+// ----- stealth -----
+
+///|
+/// System-level LAN stealth.
+///
+/// Windows Firewall cannot drop ARP, so a LAN host can still learn this
+/// machine's MAC address. What this mode can do:
+///   * inbound firewall block rules scoped to LocalSubnet for probe and
+///     broadcast protocols: ICMPv4/ICMPv6 echo, NetBIOS/SMB, mDNS, LLMNR,
+///     SSDP and WS-Discovery;
+///   * stop and disable the network discovery services (SSDP/UPnP/FDResPub);
+///   * disable NetBIOS over TCP/IP on every interface.
+/// The previous service start values and NetBIOS options are saved in
+/// `ipflip-stealth.state` so `--lan-stealth-off` can restore them exactly.
+
+///|
+/// Firewall rules installed by `--lan-stealth`: (name, protocol, local ports).
+fn stealth_rules() -> Array[(String, String, String)] {
+  [
+    ("ipflip-stealth-icmpv4", "icmpv4:8,any", ""),
+    ("ipflip-stealth-icmpv6", "icmpv6:128,any", ""),
+    ("ipflip-stealth-tcp", "TCP", "137-139,445,5357,5358"),
+    ("ipflip-stealth-udp", "UDP", "137-139,5353,5355,1900,3702"),
+  ]
+}
+
+///|
+/// Install or replace one inbound stealth rule scoped to LocalSubnet.
+async fn install_stealth_rule(
+  name : String,
+  proto : String,
+  localport : String,
+) -> Result[String, String] {
+  if rule_exists(name) {
+    let gone = run_capture("netsh", [
+      "advfirewall",
+      "firewall",
+      "delete",
+      "rule",
+      "name=" + name,
+    ])
+    guard gone.exit_code == 0 else {
+      return Err("failed to replace firewall rule " + name)
+    }
+  }
+  let args : Array[String] = [
+    "advfirewall",
+    "firewall",
+    "add",
+    "rule",
+    "name=" + name,
+    "dir=in",
+    "action=block",
+    "protocol=" + proto,
+  ]
+  if localport != "" {
+    args.push("localport=" + localport)
+  }
+  args.push("remoteip=localsubnet")
+  args.push("profile=any")
+  args.push("enable=yes")
+  let out = run_capture("netsh", args)
+  if out.exit_code == 0 {
+    Ok("installed " + name)
+  } else {
+    let detail = out.stderr.trim().to_owned()
+    Err(
+      "failed to add firewall rule " +
+      name +
+      (if detail == "" { "" } else { ": " + detail }),
+    )
+  }
+}
+
+///|
+/// Remove one stealth firewall rule if present; empty means already absent.
+async fn remove_stealth_rule(name : String) -> Result[String, String] {
+  guard rule_exists(name) else { return Ok("") }
+  let out = run_capture("netsh", [
+    "advfirewall",
+    "firewall",
+    "delete",
+    "rule",
+    "name=" + name,
+  ])
+  if out.exit_code == 0 {
+    Ok(name)
+  } else {
+    Err("failed to remove firewall rule " + name)
+  }
+}
+
+///|
+/// PowerShell that records any untracked service/interface in the state file
+/// (merging with whatever was saved by an earlier run), then disables the
+/// discovery services and NetBIOS over TCP/IP, then reads the result back.
+/// It reports `ok` only when every change is confirmed on disk/in the SCM.
+fn stealth_enable_script() -> String {
+  [
+    "$ErrorActionPreference = 'Stop'", "$state = 'ipflip-stealth.state'", "$svcs = @('upnphost','SSDPSRV','FDResPub','fdPHost')",
+    "$ifBase = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\NetBT\\Parameters\\Interfaces'",
+    "$out = ''", "try {", "  if (Test-Path -LiteralPath $state) {", "    $lines = @([IO.File]::ReadAllLines((Join-Path (Get-Location).Path $state)))",
+    "    $changed = $false", "  } else {", "    $lines = @('# ipflip stealth state v1')",
+    "    $changed = $true", "  }", "  foreach ($s in $svcs) {", "    $key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\' + $s",
+    "    if (Test-Path $key) {", "      $known = $false", "      foreach ($l in $lines) { if ($l -like ('service ' + $s + ' *')) { $known = $true } }",
+    "      if (-not $known) {", "        $st = (Get-ItemProperty -Path $key -Name Start -ErrorAction SilentlyContinue).Start",
+    "        if ($null -eq $st) { $st = 3 }", "        $run = 0", "        $p = Get-Service -Name $s -ErrorAction SilentlyContinue",
+    "        if ($p -and $p.Status -eq 'Running') { $run = 1 }", "        $lines += ('service ' + $s + ' ' + [int]$st + ' ' + $run)",
+    "        $changed = $true", "      }", "    }", "  }", "  foreach ($k in @(Get-ChildItem -Path $ifBase -ErrorAction SilentlyContinue)) {",
+    "    $n = $k.PSChildName", "    $known = $false", "    foreach ($l in $lines) { if ($l -like ('netbios ' + $n + ' *')) { $known = $true } }",
+    "    if (-not $known) {", "      $v = (Get-ItemProperty -Path $k.PSPath -Name NetbiosOptions -ErrorAction SilentlyContinue).NetbiosOptions",
+    "      if ($null -eq $v) { $old = 'absent' } else { $old = [string][int]$v }",
+    "      $lines += ('netbios ' + $n + ' ' + $old)", "      $changed = $true", "    }",
+    "  }", "  if ($changed) { [IO.File]::WriteAllLines((Join-Path (Get-Location).Path $state), [string[]]$lines) }",
+    "  foreach ($s in $svcs) {", "    $key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\' + $s",
+    "    if (Test-Path $key) {", "      New-ItemProperty -Path $key -Name Start -Value 4 -PropertyType DWord -Force | Out-Null",
+    "      $p = Get-Service -Name $s -ErrorAction SilentlyContinue", "      if ($p -and $p.Status -ne 'Stopped') { Stop-Service -Name $s -Force -ErrorAction SilentlyContinue }",
+    "    }", "  }", "  foreach ($k in @(Get-ChildItem -Path $ifBase -ErrorAction SilentlyContinue)) {",
+    "    New-ItemProperty -Path $k.PSPath -Name NetbiosOptions -Value 2 -PropertyType DWord -Force | Out-Null",
+    "  }", "  $fail = @()", "  foreach ($s in $svcs) {", "    $key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\' + $s",
+    "    if (Test-Path $key) {", "      $now = (Get-ItemProperty -Path $key -Name Start -ErrorAction SilentlyContinue).Start",
+    "      if ($null -eq $now -or [int]$now -ne 4) { $fail += ($s + ':StartNotDisabled') }",
+    "      $p = Get-Service -Name $s -ErrorAction SilentlyContinue", "      if ($p -and $p.Status -ne 'Stopped') { $fail += ($s + ':StillRunning') }",
+    "    }", "  }", "  foreach ($k in @(Get-ChildItem -Path $ifBase -ErrorAction SilentlyContinue)) {",
+    "    $now = (Get-ItemProperty -Path $k.PSPath -Name NetbiosOptions -ErrorAction SilentlyContinue).NetbiosOptions",
+    "    if ($null -eq $now -or [int]$now -ne 2) { $fail += ($k.PSChildName + ':NetbiosNotDisabled') }",
+    "  }", "  if ($fail.Count -gt 0) { $out = 'fail ' + ($fail -join ',') } else { $out = 'ok' }",
+    "} catch { $out = 'fail ' + $_.Exception.Message }", "$out",
+  ].join("\n")
+}
+
+///|
+/// PowerShell that restores services and NetBIOS from `ipflip-stealth.state`,
+/// verifies every restored value, and only then removes the state file.
+/// Without a state file nothing is changed.
+fn stealth_disable_script() -> String {
+  [
+    "$ErrorActionPreference = 'Stop'", "$state = 'ipflip-stealth.state'", "$out = ''",
+    "try {", "  if (-not (Test-Path -LiteralPath $state)) {", "    $out = 'ok nostate'",
+    "  } else {", "    $startList = @()", "    $svcChecks = @()", "    $nbChecks = @()",
+    "    foreach ($line in [IO.File]::ReadAllLines((Join-Path (Get-Location).Path $state))) {",
+    "      $t = $line.Trim()", "      if ($t.Length -eq 0 -or $t.StartsWith('#')) { continue }",
+    "      $parts = $t -split '\\s+'", "      if ($parts[0] -eq 'service' -and $parts.Length -ge 4) {",
+    "        $name = $parts[1]", "        $st = [int]$parts[2]", "        $run = [int]$parts[3]",
+    "        $key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\' + $name", "        if (Test-Path $key) {",
+    "          New-ItemProperty -Path $key -Name Start -Value $st -PropertyType DWord -Force | Out-Null",
+    "          if ($run -eq 1 -and $st -ne 4) { $startList += $name }", "          $svcChecks += ($name + '|' + $st)",
+    "        }", "      } elseif ($parts[0] -eq 'netbios' -and $parts.Length -ge 3) {",
+    "        $n = $parts[1]", "        $old = $parts[2]", "        $k = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\NetBT\\Parameters\\Interfaces\\' + $n",
+    "        if (Test-Path $k) {", "          if ($old -eq 'absent') {", "            Remove-ItemProperty -Path $k -Name NetbiosOptions -ErrorAction SilentlyContinue",
+    "          } else {", "            New-ItemProperty -Path $k -Name NetbiosOptions -Value ([int]$old) -PropertyType DWord -Force | Out-Null",
+    "          }", "          $nbChecks += ($n + '|' + $old)", "        }", "      }",
+    "    }", "    foreach ($name in $startList) { Start-Service -Name $name -ErrorAction SilentlyContinue }",
+    "    $fail = @()", "    foreach ($c in $svcChecks) {", "      $a = $c -split '\\|'",
+    "      $key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\' + $a[0]", "      $v = (Get-ItemProperty -Path $key -Name Start -ErrorAction SilentlyContinue).Start",
+    "      if ($null -eq $v -or [int]$v -ne [int]$a[1]) { $fail += ($a[0] + ':StartNotRestored') }",
+    "    }", "    foreach ($c in $nbChecks) {", "      $a = $c -split '\\|'", "      $k = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\NetBT\\Parameters\\Interfaces\\' + $a[0]",
+    "      $v = (Get-ItemProperty -Path $k -Name NetbiosOptions -ErrorAction SilentlyContinue).NetbiosOptions",
+    "      if ($a[1] -eq 'absent') {", "        if ($null -ne $v) { $fail += ($a[0] + ':NetbiosNotRemoved') }",
+    "      } else {", "        if ($null -eq $v -or [int]$v -ne [int]$a[1]) { $fail += ($a[0] + ':NetbiosNotRestored') }",
+    "      }", "    }", "    if ($fail.Count -gt 0) {", "      $out = 'fail ' + ($fail -join ',')",
+    "    } else {", "      Remove-Item -LiteralPath $state -ErrorAction SilentlyContinue",
+    "      $out = 'ok restored'", "    }", "  }", "} catch { $out = 'fail ' + $_.Exception.Message }",
+    "$out",
+  ].join("\n")
+}
+
+///|
+/// Run a stealth PowerShell helper and fold its single-line result.
+async fn run_stealth_script(script : String) -> Result[String, String] {
+  let out = ps(script)
+  if out.has_prefix("ok") {
+    Ok(out)
+  } else if out == "" {
+    Err("stealth helper produced no output")
+  } else {
+    Err(out)
+  }
+}
+
+///|
+/// Apply LAN stealth: firewall rules, discovery services, NetBIOS over TCP/IP.
+pub async fn enable_lan_stealth() -> Result[String, String] {
+  guard is_admin() else {
+    return Err("LAN stealth requires an elevated shell (Run as administrator)")
+  }
+  let rules = stealth_rules()
+  for r in rules {
+    let (name, proto, port) = r
+    match install_stealth_rule(name, proto, port) {
+      Ok(_) => ()
+      Err(msg) => return Err(msg)
+    }
+  }
+  match run_stealth_script(stealth_enable_script()) {
+    Ok(_) =>
+      Ok(
+        "LAN stealth enabled: " +
+        rules.length().to_string() +
+        " firewall rules (LocalSubnet), discovery services disabled, NetBIOS over TCP/IP disabled",
+      )
+    Err(msg) =>
+      Err(
+        "firewall rules installed but failed to disable services/NetBIOS: " +
+        msg,
+      )
+  }
+}
+
+///|
+/// Remove LAN stealth firewall rules and restore services/NetBIOS from state.
+pub async fn disable_lan_stealth() -> Result[String, String] {
+  guard is_admin() else {
+    return Err("LAN stealth requires an elevated shell (Run as administrator)")
+  }
+  let mut removed = 0
+  let rule_errors : Array[String] = []
+  let rules = stealth_rules()
+  for r in rules {
+    let (name, _, _) = r
+    match remove_stealth_rule(name) {
+      Ok(gone) => if gone != "" { removed = removed + 1 }
+      Err(msg) => rule_errors.push(msg)
+    }
+  }
+  match run_stealth_script(stealth_disable_script()) {
+    Ok(status) => {
+      let detail = if status == "ok restored" {
+        "services and NetBIOS restored from ipflip-stealth.state"
+      } else {
+        "no saved state (ipflip-stealth.state missing); services and NetBIOS left unchanged"
+      }
+      let base = "LAN stealth disabled: removed " +
+        removed.to_string() +
+        " firewall rule(s); " +
+        detail
+      if rule_errors.length() > 0 {
+        Err(
+          base +
+          "; failed to remove firewall rule(s): " +
+          rule_errors.join(", "),
+        )
+      } else {
+        Ok(base)
+      }
+    }
+    Err(msg) => {
+      let tail = if rule_errors.length() > 0 {
+        " (also failed to remove firewall rule(s): " +
+        rule_errors.join(", ") +
+        ")"
+      } else {
+        ""
+      }
+      Err("restore failed: " + msg + tail)
+    }
+  }
+}
+
+// ----- egress -----
+
+///|
+/// Public egress (WAN) IP rotation framework.
+///
+/// The default LAN rotation only changes this machine's local address behind
+/// the router; NAT44/NAT66 means the address websites see does not change.
+/// This loop instead runs a user-supplied switching command each cycle
+/// (`--rotate-cmd`) and verifies the public egress IP through a plain-text
+/// echo URL (`--egress-url`). The actual switch mechanism (proxy pool,
+/// dial-up redial, multi-WAN, ...) stays external and pluggable.
+
+///|
+/// Shorten captured command output for one log line.
+fn brief_text(s : String) -> String {
+  let t = s.trim().to_owned()
+  if t.length() > 200 {
+    t[:200].to_owned() + "..."
+  } else {
+    t
+  }
+}
+
+///|
+/// True when `s` is a dotted-quad IPv4 or a valid IPv6 address.
+fn looks_like_ip(s : String) -> Bool {
+  if is_ipv4(s) {
+    return true
+  }
+  match parse_ipv6(s) {
+    Some(_) => true
+    None => false
+  }
+}
+
+///|
+/// Fetch the public egress IP from a plain-text echo URL.
+/// PowerShell is tried first because it honours the system (WinINET) proxy
+/// settings; `curl.exe` is the fallback and only sees its own `http_proxy` /
+/// `https_proxy` environment, not system proxy settings.
+pub async fn fetch_egress_ip(url : String) -> Result[String, String] {
+  let script = "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { (Invoke-WebRequest -Uri " +
+    ps_quote(url) +
+    " -UseBasicParsing -TimeoutSec 10).Content.Trim() } catch { '' }"
+  let ps_body = ps(script)
+  if looks_like_ip(ps_body) {
+    return Ok(ps_body)
+  }
+  let ps_detail = if ps_body == "" {
+    "powershell: no body or error"
+  } else {
+    "powershell body: " + brief_text(ps_body)
+  }
+  let out = run_capture("curl.exe", ["-fsS", "--max-time", "10", url])
+  if out.exit_code == 0 {
+    let body = out.stdout.trim().to_owned()
+    if looks_like_ip(body) {
+      return Ok(body)
+    }
+    return Err(
+      url +
+      " (" +
+      ps_detail +
+      "; curl unexpected body: " +
+      brief_text(body) +
+      ")",
+    )
+  }
+  let err = out.stderr.trim().to_owned()
+  let curl_detail = "curl exit " +
+    out.exit_code.to_string() +
+    (if err == "" { "" } else { ": " + brief_text(err) })
+  Err(url + " (" + ps_detail + "; " + curl_detail + ")")
+}
+
+///|
+/// Run the user-supplied egress switch command through PowerShell.
+pub async fn run_rotate_command(cmd : String) -> Result[String, String] {
+  let started = @async.now()
+  let out = run_capture("powershell", [
+    "-NoProfile", "-NonInteractive", "-Command", cmd,
+  ])
+  let ms = @async.now() - started
+  if out.exit_code == 0 {
+    Ok("exit=0 in " + ms.to_string() + " ms")
+  } else {
+    let detail = if out.stderr.trim() != "" { out.stderr } else { out.stdout }
+    let d = brief_text(detail)
+    Err(
+      "exit=" +
+      out.exit_code.to_string() +
+      " in " +
+      ms.to_string() +
+      " ms" +
+      (if d == "" { "" } else { ": " + d }),
+    )
+  }
+}
+
+///|
+/// Egress rotation loop: run `--rotate-cmd` each cycle and verify the public
+/// IP through `--egress-url`. Never touches the adapter, so no administrator
+/// rights are required here (the switch command handles its own privileges).
+pub async fn run_egress_loop(cfg : Config) -> Unit {
+  let mut previous : String? = None
+  let mut changes = 0
+  if cfg.egress_url == "" {
+    log(
+      "warn: --rotate-cmd is set without --egress-url; egress IP change cannot be verified",
+    )
+  } else {
+    match fetch_egress_ip(cfg.egress_url) {
+      Ok(ip) => {
+        previous = Some(ip)
+        log("egress: current " + ip)
+      }
+      Err(msg) => log("egress: initial check failed: " + msg)
+    }
+  }
+  let mut cycles = 0
+  while cfg.max_changes == 0 || cycles < cfg.max_changes {
+    cycles = cycles + 1
+    if cfg.rotate_cmd != "" {
+      if cfg.dry_run {
+        log("dry-run: would run rotate command: " + cfg.rotate_cmd)
+      } else {
+        match run_rotate_command(cfg.rotate_cmd) {
+          Ok(detail) => log("egress: rotate command ok (" + detail + ")")
+          Err(detail) => log("egress: rotate command failed (" + detail + ")")
+        }
+      }
+    }
+    if cfg.egress_url != "" {
+      match fetch_egress_ip(cfg.egress_url) {
+        Ok(ip) => {
+          match previous {
+            Some(old) =>
+              if old == ip {
+                log("egress: unchanged " + ip)
+              } else {
+                changes = changes + 1
+                log("egress: changed " + old + " -> " + ip)
+              }
+            None => log("egress: current " + ip)
+          }
+          previous = Some(ip)
+        }
+        Err(msg) => log("egress: check failed: " + msg)
+      }
+    }
+    if cfg.max_changes != 0 && cycles >= cfg.max_changes {
+      break
+    }
+    @async.sleep(cfg.interval())
+  }
+  log(
+    "egress done: " +
+    changes.to_string() +
+    " ip change(s) in " +
+    cycles.to_string() +
+    " cycle(s)",
+  )
+}
+
 // ----- monitor -----
 
 ///|
@@ -3293,6 +3763,7 @@ pub async fn run_monitor_once(
   println("")
   println(table_text(rows, 50, 0, -1, clip_pids, blocked))
 }
+
 // ----- rotate -----
 
 ///|
@@ -3806,6 +4277,7 @@ pub async fn run_loop(original : Config) -> Unit {
     " cycle(s)",
   )
 }
+
 // ----- CLI -----
 
 ///|
@@ -3839,6 +4311,10 @@ fn usage() -> String {
     "  --unblock-remote <ep>  remove a previous block; --list-blocks shows all rules",
     "  --block-inbound <pid|name|path>  block inbound for one process or program",
     "  --unblock-inbound <name|path>   remove an inbound program block", "  --block-keep       keep existing connections when installing a block",
+    "  --lan-stealth      LAN stealth: block LAN probes, disable discovery services and NetBIOS",
+    "  --lan-stealth-off  remove stealth rules and restore saved service/NetBIOS state",
+    "  --egress-url <url> plain-text echo URL to read the public egress IP (starts egress loop)",
+    "  --rotate-cmd <cmd> PowerShell command run each egress cycle to switch the public IP",
     "  --times <n>        number of changes, 0 = forever      (default 0)", "  --once             perform exactly one change",
     "  --dry-run          scan and report, never touch the adapter", "  --full-scan        classify the whole subnet before picking (slower)",
     "  --scan             draw random addresses until one is free, print it and exit",
@@ -4140,6 +4616,18 @@ fn parse_args(args : Array[String]) -> Result[(Config, Int32), String] {
         cfg.block_keep_existing = true
         need = false
       }
+      "--lan-stealth" => {
+        cfg.lan_stealth = true
+        block_requested = true
+        need = false
+      }
+      "--lan-stealth-off" => {
+        cfg.lan_stealth_off = true
+        block_requested = true
+        need = false
+      }
+      "--egress-url" => cur = "egress-url"
+      "--rotate-cmd" => cur = "rotate-cmd"
       "--list-blocks" => {
         cfg.list_blocks = true
         need = false
@@ -4387,6 +4875,22 @@ fn parse_args(args : Array[String]) -> Result[(Config, Int32), String] {
                 "--block-interval expects <m> or <min>-<max>, got " + v,
               )
           }
+        "egress-url" => {
+          let t = v.trim().to_owned()
+          if !(t.has_prefix("http://") || t.has_prefix("https://")) {
+            return Err(
+              "--egress-url expects an http:// or https:// URL, got " + v,
+            )
+          }
+          cfg.egress_url = t
+        }
+        "rotate-cmd" => {
+          let t = v.trim().to_owned()
+          if t == "" {
+            return Err("--rotate-cmd must not be empty")
+          }
+          cfg.rotate_cmd = t
+        }
         _ => return Err("unhandled option " + a)
       }
     }
@@ -4429,9 +4933,13 @@ fn parse_args(args : Array[String]) -> Result[(Config, Int32), String] {
       )
     }
   }
-  // A firewall-only invocation must not silently start the rotation loop.
-  // Monitor/scan modes still apply the rules first and then run as requested.
-  if block_requested && mode == 0 {
+  // Egress rotation is its own loop: it never touches the adapter, so it gets
+  // its own mode instead of the LAN rotation loop. Firewall actions still run
+  // before the loop (see main). A firewall-only invocation must not silently
+  // start the LAN rotation loop.
+  if mode == 0 && (cfg.egress_url != "" || cfg.rotate_cmd != "") {
+    mode = 6
+  } else if block_requested && mode == 0 {
     mode = 5
   }
   Ok((cfg, mode))
@@ -4584,9 +5092,12 @@ async fn main {
           cfg.monitor_tx_alert_bps,
           cfg.blocked_endpoints,
         )
+      } else if mode == 6 {
+        run_egress_loop(cfg)
       } else if mode != 5 {
         run_loop(cfg)
       }
     }
   }
 }
+

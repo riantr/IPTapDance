@@ -34,7 +34,13 @@ pub async fn delete_v6_address(Config, String) -> (Bool, String)
 
 pub async fn deprecate_v6_address(Config, String) -> (Bool, String)
 
+pub async fn disable_lan_stealth() -> Result[String, String]
+
+pub async fn enable_lan_stealth() -> Result[String, String]
+
 pub fn endpoint_matches(RemoteEndpoint, String, Int32) -> Bool
+
+pub async fn fetch_egress_ip(String) -> Result[String, String]
 
 pub fn hex4(Int32) -> String
 
@@ -98,11 +104,15 @@ pub fn rule_name(RemoteEndpoint) -> String
 
 pub async fn run_capture(String, Array[String]) -> CmdOutput
 
+pub async fn run_egress_loop(Config) -> Unit
+
 pub async fn run_loop(Config) -> Unit
 
 pub async fn run_monitor(Int32, Bool, Config?, String, Bool, Int32, Int64, Array[RemoteEndpoint]) -> Unit
 
 pub async fn run_monitor_once(Bool, Bool, Int32, Int64, Array[RemoteEndpoint]) -> Unit
+
+pub async fn run_rotate_command(String) -> Result[String, String]
 
 pub fn same_ip(String, String) -> Bool
 
@@ -173,6 +183,10 @@ pub(all) struct Config {
   mut unblock_inbound : Array[String]
   mut block_keep_existing : Bool
   mut list_blocks : Bool
+  mut lan_stealth : Bool
+  mut lan_stealth_off : Bool
+  mut egress_url : String
+  mut rotate_cmd : String
 }
 pub fn Config::addr(Self, Int32) -> String
 pub fn Config::blocking_enabled(Self) -> Bool

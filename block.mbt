@@ -679,7 +679,9 @@ pub async fn list_blocks() -> Array[String] {
   let seen : Array[String] = []
   for line in split_lines(out.stdout) {
     let t = line.trim().to_owned()
-    let ipflip_rule = t.contains("ipflip-block-") || t.contains("ipflip-in-")
+    let ipflip_rule = t.contains("ipflip-block-") ||
+      t.contains("ipflip-in-") ||
+      t.contains("ipflip-stealth-")
     if ipflip_rule && !seen.contains(t) {
       seen.push(t)
     }
@@ -717,6 +719,30 @@ pub async fn apply_blocks(cfg : Config) -> Unit {
           }
         }
       Err(msg) => println("error: " + msg)
+    }
+  }
+  if cfg.lan_stealth_off {
+    if cfg.dry_run {
+      println(
+        "dry-run: would disable LAN stealth (remove ipflip-stealth-* rules; restore services and NetBIOS)",
+      )
+    } else {
+      match disable_lan_stealth() {
+        Ok(msg) => println(msg)
+        Err(msg) => println("error: " + msg)
+      }
+    }
+  }
+  if cfg.lan_stealth {
+    if cfg.dry_run {
+      println(
+        "dry-run: would enable LAN stealth (LocalSubnet inbound block rules; disable discovery services and NetBIOS over TCP/IP)",
+      )
+    } else {
+      match enable_lan_stealth() {
+        Ok(msg) => println(msg)
+        Err(msg) => println("error: " + msg)
+      }
     }
   }
   for ep in cfg.blocked_endpoints {

@@ -88,6 +88,17 @@ pub(all) struct Config {
   mut block_keep_existing : Bool
   /// Print the installed ipflip firewall rules and exit.
   mut list_blocks : Bool
+  /// Enable system-level LAN stealth (firewall rules, discovery services,
+  /// NetBIOS over TCP/IP).
+  mut lan_stealth : Bool
+  /// Remove LAN stealth firewall rules and restore saved service/NetBIOS state.
+  mut lan_stealth_off : Bool
+  /// Plain-text echo URL used to read the public egress IP, e.g.
+  /// `https://api.ipify.org`. Empty disables egress verification.
+  mut egress_url : String
+  /// Command run once per egress rotation cycle to switch the public
+  /// egress (proxy switch, dial-up redial, ...). Empty means verify only.
+  mut rotate_cmd : String
 }
 
 ///|
@@ -140,6 +151,10 @@ pub fn Config::default() -> Config {
     unblock_inbound: [],
     block_keep_existing: false,
     list_blocks: false,
+    lan_stealth: false,
+    lan_stealth_off: false,
+    egress_url: "",
+    rotate_cmd: "",
   }
 }
 
